@@ -42,15 +42,6 @@ model = dict(
     ),
     deformable_num_points=4,
     gt_points_dir=gt_points_dir,
-    supervise_camera_head=True,
-    camera_loss_cfg=dict(
-        weight=5.0,
-        loss_type='l1',
-        gamma=0.6,
-        weight_trans=1.0,
-        weight_rot=1.0,
-        weight_focal=0.5,
-        min_valid_points=100),
     bbox_head=dict(
         type='IGDetHead',
         n_classes=18,
@@ -99,24 +90,12 @@ class_names = [
     'toilet', 'sink', 'bathtub', 'garbagebin'
 ]
 
-train_collect_keys = [
-    'img', 'gt_bboxes_3d', 'gt_labels_3d', 'pose_matrix', 'axis_align_matrix',
-    'gt_depth_valid_masks', 'gt_extrinsics_vggt', 'gt_intrinsics', 'vggt_gt_scale'
-]
-
-test_collect_keys = [
+collect_keys = [
     'img', 'gt_bboxes_3d', 'gt_labels_3d', 'pose_matrix',
     'axis_align_matrix'
 ]
 
-train_input_modality = dict(
-    use_camera=True,
-    use_depth=True,
-    use_lidar=False,
-    use_neuralrecon_depth=False,
-    use_ray=False)
-
-test_input_modality = dict(
+input_modality = dict(
     use_camera=True,
     use_depth=False,
     use_lidar=False,
@@ -132,16 +111,10 @@ train_pipeline = [
             dict(type='LoadImageFromFile', file_client_args=dict(backend='disk')),
             dict(type='Resize', scale=(320, 240), keep_ratio=True, interpolation='bicubic'),
         ],
-        loading='random',
-        depth_scale=1000.0
+        loading='random'
     ),
-    dict(
-        type='BuildVGGTGroundTruth',
-        points_root=gt_points_dir,
-        num_point_features=6,
-        max_depth=30.0),
     dict(type='LoadFirstFramePose'),
-    dict(type='PackNeRFDetInputs', keys=train_collect_keys)
+    dict(type='PackNeRFDetInputs', keys=collect_keys)
 ]
 
 test_pipeline = [
@@ -156,7 +129,7 @@ test_pipeline = [
         loading='uniform'
     ),
     dict(type='LoadFirstFramePose'),
-    dict(type='PackNeRFDetInputs', keys=test_collect_keys)
+    dict(type='PackNeRFDetInputs', keys=collect_keys)
 ]
 
 train_dataloader = dict(
@@ -172,7 +145,7 @@ train_dataloader = dict(
             data_root=data_root,
             ann_file='scannet_infos_train_mvod.pkl',
             pipeline=train_pipeline,
-            modality=train_input_modality,
+            modality=input_modality,
             test_mode=False,
             filter_empty_gt=True,
             box_type_3d='Depth',
@@ -190,7 +163,7 @@ val_dataloader = dict(
         type='MultiViewScanNetDataset',
         data_root=data_root,
         ann_file='scannet_infos_val_mvod.pkl',
-        modality=test_input_modality,
+        modality=input_modality,
         load_eval_anns=True,
         filter_empty_gt=False,
         box_type_3d='Depth',

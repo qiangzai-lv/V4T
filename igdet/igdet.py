@@ -16,8 +16,6 @@ from igdet.detr3_models.position_embedding import PositionEmbeddingCoordsSine
 from igdet.device import autocast
 from igdet.feature_projection import VGGTFeatureProjector
 from igdet.geometry_attention import GeometryAwareDeformableDecoder
-from igdet.vggt_camera_loss import (
-    VGGT_CAMERA_LOSS_DEFAULTS, compute_vggt_camera_loss)
 from igdet.vggt_ground_truth import mean_point_distance, transform_points
 from igdet.vggt_lora import (
     configure_vggt_lora, enable_lora_parameters,
@@ -53,9 +51,7 @@ class IGDet(Base3DDetector):
             token_dim: int = 512,
             position_embedding: str = 'fourier',
             vggt_lora_cfg: OptConfigType = None,
-            deformable_num_points: int = 4,
-            supervise_camera_head: bool = False,
-            camera_loss_cfg: OptConfigType = None):
+            deformable_num_points: int = 4):
         super().__init__(data_preprocessor=data_preprocessor, init_cfg=init_cfg)
         self.bbox_head = MODELS.build(dict(
             bbox_head, train_cfg=train_cfg, test_cfg=test_cfg))
@@ -71,13 +67,6 @@ class IGDet(Base3DDetector):
         if self.vggt_encoder.camera_head is None or dense_head is None:
             raise ValueError('VGGT camera and dense heads are required')
 
-        self.supervise_camera_head = bool(supervise_camera_head)
-        self.camera_loss_cfg = dict(VGGT_CAMERA_LOSS_DEFAULTS)
-        if camera_loss_cfg is not None:
-            unknown_keys = set(camera_loss_cfg) - set(self.camera_loss_cfg)
-            if unknown_keys:
-                raise ValueError(f'Unknown camera_loss_cfg keys: {sorted(unknown_keys)}')
-            self.camera_loss_cfg.update(camera_loss_cfg)
         lora_summary = configure_vggt_lora(
             self.vggt_encoder.aggregator, vggt_lora_cfg)
         log_vggt_lora_summary(lora_summary, vggt_lora_cfg)
@@ -110,9 +99,6 @@ class IGDet(Base3DDetector):
         if self.vggt_lora_enabled:
             enable_lora_parameters(self.vggt_encoder.aggregator)
             self.vggt_encoder.aggregator.train(training)
-        camera_head = self.vggt_encoder.camera_head
-        camera_head.requires_grad_(self.supervise_camera_head)
-        camera_head.train(training and self.supervise_camera_head)
 
     def train(self, mode=True):
         super().train(mode)
@@ -185,21 +171,18 @@ class IGDet(Base3DDetector):
             scales.append(self._vggt_gt_scale_cache[cache_key])
         return reference.new_tensor(scales, dtype=torch.float32)
 
+    @torch.no_grad()
     def _build_projection_cameras(self, tokens, patch_start, images):
         cached_tokens = [token.contiguous() if token is not None else None
                          for token in tokens]
-        camera_grad_enabled = (self.supervise_camera_head and self.training
-                               and torch.is_grad_enabled())
-        with torch.set_grad_enabled(camera_grad_enabled), autocast(
-                images.device, enabled=False):
+        with torch.autocast(device_type=images.device.type, enabled=False):
             pose_encoding = self.vggt_encoder.camera_head(
                 cached_tokens, patch_token_start=patch_start)
-        with torch.no_grad(), autocast(images.device, enabled=False):
             extrinsics, intrinsics = encoding_to_camera(
-                pose_encoding.detach(), images.shape[-2:])
+                pose_encoding, images.shape[-2:])
         if not torch.isfinite(intrinsics).all():
             raise FloatingPointError('VGGT intrinsics contain non-finite values')
-        return extrinsics, intrinsics, pose_encoding
+        return extrinsics, intrinsics
 
     def _initial_queries(self, batch_size):
         query = self.query_embedding
@@ -213,7 +196,7 @@ class IGDet(Base3DDetector):
     def _decode_scene(self, batch_inputs_dict, batch_data_samples):
         tokens, patch_start, images = self.extract_feat(batch_inputs_dict)
         feature_maps = self.feature_projector(tokens, images, patch_start)
-        extrinsics, intrinsics, pose_encoding = self._build_projection_cameras(
+        extrinsics, intrinsics = self._build_projection_cameras(
             tokens, patch_start, images)
         batch_inputs_dict['vggt_gt_scale'] = self._resolve_vggt_gt_scale(
             batch_inputs_dict, batch_data_samples, images)
@@ -222,29 +205,20 @@ class IGDet(Base3DDetector):
             query.to(feature_maps[0].dtype), feature_maps, centers,
             extrinsics, intrinsics, images.shape[-2:], self.pos_embedding,
             self.query_projection, self.bbox_head.center_heads)
-        return features, refined_centers, sizes, pose_encoding, images.shape[-2:]
+        return features, refined_centers, sizes
 
     def loss(self, batch_inputs_dict: dict, batch_data_samples: SampleList,
              **kwargs) -> dict:
-        features, centers, sizes, pose_encoding, image_shape = self._decode_scene(
+        features, centers, sizes = self._decode_scene(
             batch_inputs_dict, batch_data_samples)
-        losses = {}
-        if self.supervise_camera_head:
-            losses.update(compute_vggt_camera_loss(
-                pose_encoding, batch_inputs_dict['gt_extrinsics_vggt'],
-                batch_inputs_dict['gt_intrinsics'],
-                batch_inputs_dict['gt_depth_valid_masks'], image_shape,
-                **self.camera_loss_cfg))
         detection_losses = self.bbox_head.loss(
             features, batch_data_samples, batch_inputs_dict,
             refined_query_xyz=centers, initial_query_sizes=sizes, **kwargs)
-        losses.update({f'igdet_{name}': value
-                       for name, value in detection_losses.items()})
-        return losses
+        return {f'igdet_{name}': value for name, value in detection_losses.items()}
 
     def predict(self, batch_inputs_dict: dict, batch_data_samples: SampleList,
                 **kwargs) -> SampleList:
-        features, centers, sizes, _, _ = self._decode_scene(
+        features, centers, sizes = self._decode_scene(
             batch_inputs_dict, batch_data_samples)
         predictions = self.bbox_head.predict(
             features, batch_data_samples, batch_inputs_dict,
@@ -253,7 +227,7 @@ class IGDet(Base3DDetector):
 
     def _forward(self, batch_inputs_dict: dict,
                  batch_data_samples: SampleList) -> dict:
-        features, centers, sizes, _, _ = self._decode_scene(
+        features, centers, sizes = self._decode_scene(
             batch_inputs_dict, batch_data_samples)
         return self.bbox_head(
             features, batch_inputs_dict, refined_query_xyz=centers,

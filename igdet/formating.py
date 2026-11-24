@@ -55,8 +55,7 @@ class PackNeRFDetInputs(BaseTransform):
     NERF_INPUT_KEYS = [
         'img', 'denorm_images', 'depth', 'lightpos', 'nerf_sizes', 'raydirs',
         'c2w', 'intrinsic', 'points', 'pose_matrix', 'axis_align_matrix',
-        'avg_distance', 'gt_depth_valid_masks', 'gt_extrinsics_vggt',
-        'gt_intrinsics', 'vggt_gt_scale'
+        'avg_distance', 'vggt_gt_scale'
     ]
 
     INSTANCEDATA_3D_KEYS = [
@@ -286,11 +285,8 @@ class PackNeRFDetInputs(BaseTransform):
         if 'gt_depths' in results:
             results['gt_depths'] = to_tensor(results['gt_depths'])
 
-        for key in (
-                'gt_depth_valid_masks', 'gt_extrinsics_vggt',
-                'gt_intrinsics', 'vggt_gt_scale'):
-            if key in results and not isinstance(results[key], torch.Tensor):
-                results[key] = to_tensor(results[key])
+        if 'vggt_gt_scale' in results:
+            results['vggt_gt_scale'] = to_tensor(results['vggt_gt_scale'])
 
         data_sample = NeRFDet3DDataSample()
         gt_instances_3d = InstanceData()

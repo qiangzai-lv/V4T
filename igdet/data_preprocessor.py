@@ -19,10 +19,6 @@ from mmdet3d.registry import MODELS
 @MODELS.register_module()
 class IGDetDataPreprocessor(DetDataPreprocessor):
 
-    VGGT_GT_INPUT_KEYS = (
-        'gt_depth_valid_masks', 'gt_extrinsics_vggt',
-        'gt_intrinsics', 'vggt_gt_scale')
-
     def __init__(self,
                  batch_first: bool = True,
                  mean: Sequence[Number] = None,
@@ -105,36 +101,11 @@ class IGDetDataPreprocessor(DetDataPreprocessor):
                     imgs, data_samples = batch_aug(imgs, data_samples)
             batch_inputs['imgs'] = imgs  #
 
-        target_shape = (
-            tuple(batch_inputs['imgs'].shape[-2:])
-            if 'imgs' in batch_inputs else None)
-        for key in self.VGGT_GT_INPUT_KEYS:
-            if key not in inputs:
-                continue
-            value = inputs[key]
-            if isinstance(value, (list, tuple)):
-                tensors = list(value)
-                if key == 'gt_depth_valid_masks':
-                    if target_shape is None:
-                        raise ValueError(
-                            f'{key} requires images for spatial padding')
-                    padded = []
-                    for tensor in tensors:
-                        pad_h = target_shape[0] - tensor.shape[-2]
-                        pad_w = target_shape[1] - tensor.shape[-1]
-                        if pad_h < 0 or pad_w < 0:
-                            raise ValueError(
-                                f'{key} is larger than the padded images')
-                        padded.append(F.pad(
-                            tensor, (0, pad_w, 0, pad_h),
-                            mode='constant', value=0))
-                    tensors = padded
-                try:
-                    value = torch.stack(tensors)
-                except RuntimeError as error:
-                    raise ValueError(
-                        f'Cannot batch {key}; sample shapes differ') from error
-            batch_inputs[key] = value
+        if 'vggt_gt_scale' in inputs:
+            scale = inputs['vggt_gt_scale']
+            if isinstance(scale, (list, tuple)):
+                scale = torch.stack(scale)
+            batch_inputs['vggt_gt_scale'] = scale
 
         if 'depth' in inputs.keys():
             batch_inputs['depth'] = inputs['depth']

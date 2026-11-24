@@ -63,7 +63,7 @@ def _gt_inverse_components(reference, first_frame_pose, axis_align_matrix,
 
 def denormalize_vggt_gt_points(points, first_frame_pose, axis_align_matrix,
                                scene_scale):
-    """Invert BuildVGGTGroundTruth's first-camera point normalization."""
+    """Map VGGT points into axis-aligned metric coordinates."""
     if points.ndim != 4 or points.shape[-1] != 3:
         raise ValueError('points must have shape [B, V, Q, 3]')
     with torch.autocast(device_type=points.device.type, enabled=False):
