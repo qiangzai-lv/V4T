@@ -20,9 +20,8 @@ from mmdet3d.registry import MODELS
 class IGDetDataPreprocessor(DetDataPreprocessor):
 
     VGGT_GT_INPUT_KEYS = (
-        'gt_depths_vggt', 'gt_depth_valid_masks',
-        'gt_scene_points_vggt', 'gt_extrinsics_vggt',
-        'gt_c2w_vggt', 'gt_intrinsics', 'vggt_gt_scale')
+        'gt_depth_valid_masks', 'gt_extrinsics_vggt',
+        'gt_intrinsics', 'vggt_gt_scale')
 
     def __init__(self,
                  batch_first: bool = True,
@@ -55,19 +54,6 @@ class IGDetDataPreprocessor(DetDataPreprocessor):
             batch_augments=batch_augments)
         self.batch_first = batch_first
 
-    def _move_multiview_instances(self, data_samples):
-        if data_samples is None:
-            return
-        for data_sample in data_samples:
-            view_instances = getattr(data_sample, 'gt_instances_2d', None)
-            if view_instances is None:
-                continue
-            data_sample.gt_instances_2d = [
-                instances.to(
-                    self.device, non_blocking=self._non_blocking)
-                for instances in view_instances
-            ]
-
     def forward(self,
                 data: Union[dict, List[dict]],
                 training: bool = False) -> Union[dict, List[dict]]:
@@ -80,17 +66,6 @@ class IGDetDataPreprocessor(DetDataPreprocessor):
                     data[aug_id], training)
                 aug_batch_data.append(single_aug_batch_data)
             return aug_batch_data
-
-        if not isinstance(data.get('inputs'), dict):
-            data = super().forward(data, training=training)
-            images = data['inputs']
-            if images.ndim != 4:
-                raise ValueError(
-                    'Standard 2D inputs must have shape [B, C, H, W]')
-            return {
-                'inputs': {'imgs': images.unsqueeze(1)},
-                'data_samples': data['data_samples'],
-            }
 
         return self.simple_process(data, training)
 
@@ -139,7 +114,7 @@ class IGDetDataPreprocessor(DetDataPreprocessor):
             value = inputs[key]
             if isinstance(value, (list, tuple)):
                 tensors = list(value)
-                if key in ('gt_depths_vggt', 'gt_depth_valid_masks'):
+                if key == 'gt_depth_valid_masks':
                     if target_shape is None:
                         raise ValueError(
                             f'{key} requires images for spatial padding')
@@ -189,7 +164,6 @@ class IGDetDataPreprocessor(DetDataPreprocessor):
     def collate_data(self, data: dict) -> dict:
 
         data = self.cast_data(data)  # type: ignore put on gpu
-        self._move_multiview_instances(data.get('data_samples'))
 
         if 'img' in data['inputs']:
             _batch_imgs = data['inputs']['img']

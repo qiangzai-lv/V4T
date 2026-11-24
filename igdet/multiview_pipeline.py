@@ -4,7 +4,6 @@ import numpy as np
 from mmcv.transforms import BaseTransform, Compose
 
 from mmdet3d.registry import TRANSFORMS
-from .scannet_multiview_dataset import build_view_2d_instances
 from .vggt_ground_truth import load_and_resize_depth
 
 
@@ -92,12 +91,9 @@ class MultiViewPipeline(BaseTransform):
         imgs = []
         extrinsics = []
         src_img_paths = []
-        view_2d_instances = []
-        view_img_ids = []
         view_ori_shapes = []
         view_img_shapes = []
         view_scale_factors = []
-        all_2d_annotations = results.get('ann_info_2d')
         has_depth = 'depth_info' in results
         depths_metric = []
         selected_c2w = []
@@ -120,11 +116,6 @@ class MultiViewPipeline(BaseTransform):
                 new_height, new_width = frame_results['img_shape'][:2]
                 scale_factor = (
                     new_width / ori_width, new_height / ori_height)
-            if all_2d_annotations is not None:
-                view_2d_instances.append(build_view_2d_instances(
-                    all_2d_annotations[view_index],
-                    tuple(scale_factor[:2]), frame_results['img_shape']))
-                view_img_ids.append(int(results['image_ids_2d'][view_index]))
             view_scale_factors.append(tuple(scale_factor[:4]))
             if has_depth:
                 depth_path = results['depth_info'][view_index]['filename']
@@ -155,9 +146,6 @@ class MultiViewPipeline(BaseTransform):
         results['view_ori_shapes'] = view_ori_shapes
         results['view_img_shapes'] = view_img_shapes
         results['view_scale_factors'] = view_scale_factors
-        if all_2d_annotations is not None:
-            results['gt_instances_2d'] = view_2d_instances
-            results['view_img_ids'] = view_img_ids
         if has_depth:
             results['gt_depths_metric'] = np.stack(
                 depths_metric).astype(np.float32)

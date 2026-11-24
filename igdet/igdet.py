@@ -1,48 +1,40 @@
+import math
 from pathlib import Path
-from typing import List, Tuple, Union
 
 import numpy as np
 import torch
+from torch import nn
+from torch.nn import functional as F
 
 from mmdet3d.models.detectors import Base3DDetector
 from mmdet3d.registry import MODELS
 from mmdet3d.structures.det3d_data_sample import SampleList
 from mmdet3d.utils import ConfigType, OptConfigType
-from igdet.camera_alignment import (
-    denormalize_vggt_boxes, denormalize_vggt_gt_points,
-    load_axis_aligned_points)
+from igdet.camera_alignment import load_axis_aligned_points
 from igdet.detr3_models.helpers import GenericMLP
 from igdet.detr3_models.position_embedding import PositionEmbeddingCoordsSine
-from igdet.device import autocast, get_device
-from igdet.feature_projection import VGGTDetectionPyramid, VGGTFeatureProjector
+from igdet.device import autocast
+from igdet.feature_projection import VGGTFeatureProjector
 from igdet.geometry_attention import GeometryAwareDeformableDecoder
-from igdet.grounding_dino_encoder import GroundingDINOSemanticEncoder
-from igdet.instance_aggregation import InstanceQueryAggregator
-from igdet.query_correspondence import select_reconstruction_boxes
-from igdet.reconstruction_object_head import ReconstructionObjectHead
 from igdet.vggt_camera_loss import (
-    compute_vggt_camera_loss, VGGT_CAMERA_LOSS_DEFAULTS)
+    VGGT_CAMERA_LOSS_DEFAULTS, compute_vggt_camera_loss)
 from igdet.vggt_ground_truth import mean_point_distance, transform_points
 from igdet.vggt_lora import (
     configure_vggt_lora, enable_lora_parameters,
     log_vggt_lora_summary, vggt_feature_grad_context)
-from igdet.prediction_visualization import (
-    save_scene_reconstruction_visualizations)
-from igdet.visualization_colors import CLASS_COLORS
-from igdet.two_d_retention import (
-    read_2d_checkpoint, restore_vggt_2d_components, scale_retention_losses)
 from vggt_omega.models import VGGTOmega
 from vggt_omega.utils.pose_enc import encoding_to_camera
 
-device = get_device()
 
-
-def resolve_reconstruction_query_dims(semantic_encoder):
-    query_dims = int(
-        semantic_encoder.model.bbox_head.reconstruction_dims)
-    if query_dims <= 0:
-        raise ValueError('reconstruction query dimensions must be positive')
-    return query_dims
+def initialize_query_embeddings(num_queries: int, token_dim: int) -> torch.Tensor:
+    """Initialize distinct content queries with Xavier variance and no RNG."""
+    if not 0 < num_queries < token_dim:
+        raise ValueError('Expected 0 < num_queries < token_dim')
+    # The non-constant DCT rows are orthogonal with zero mean and variance 1/2.
+    frequencies = torch.arange(1, num_queries + 1, dtype=torch.float64)[:, None]
+    channels = torch.arange(token_dim, dtype=torch.float64) + 0.5
+    values = torch.cos((math.pi / token_dim) * frequencies * channels)
+    return values.float().mul_(math.sqrt(4.0 / (num_queries + token_dim)))
 
 
 @MODELS.register_module()
@@ -50,268 +42,89 @@ class IGDet(Base3DDetector):
     def __init__(
             self,
             bbox_head: ConfigType,
+            decoder_cfg: ConfigType,
+            vggt_omega_checkpoint: str,
+            gt_points_dir: str,
             train_cfg: OptConfigType = None,
             test_cfg: OptConfigType = None,
             data_preprocessor: OptConfigType = None,
             init_cfg: OptConfigType = None,
-            g_dino_cfg: OptConfigType = None,
-            decoder_cfg: OptConfigType = None,
-            num_queries=128,
-            token_dim=1024,
-            test_only_last_layer=True,
-            position_embedding="fourier",
-            if_mix_precision=False,
-            vggt_omega_checkpoint=None,
-            vggt_lora_cfg=None,
-            detection_pyramid_cfg=None,
-            deformable_num_points=4,
-            reconstruction_nms_cfg=None,
-            instance_aggregation_cfg=None,
-            gt_points_dir=None,
-            supervise_2d_bbox=False,
-            train_2d_only=False,
-            reconstruction_depth_loss_weight=1.0,
-            reconstruction_point_loss_weight=0.5,
-            reconstruction_object_head_cfg=None,
-            supervise_instance_consistency=False,
-            instance_consistency_cfg=None,
-            scene_query_exchange_cfg=None,
-            supervise_camera_head=False,
-            camera_loss_cfg=None,
-            supervise_confident_query_depth=False,
-            confident_query_depth_cfg=None,
-            prediction_visualization=False,
-            prediction_visualization_dir='work_dirs/igdet_visualizations',
-            prediction_visualization_score_thr=0.1,
-            two_d_retention_cfg=None,
-    ):
-
+            num_queries: int = 256,
+            token_dim: int = 512,
+            position_embedding: str = 'fourier',
+            vggt_lora_cfg: OptConfigType = None,
+            deformable_num_points: int = 4,
+            supervise_camera_head: bool = False,
+            camera_loss_cfg: OptConfigType = None):
         super().__init__(data_preprocessor=data_preprocessor, init_cfg=init_cfg)
-        self.train_2d_only = bool(train_2d_only)
-        self.two_d_retention_cfg = dict(two_d_retention_cfg or {})
-        self.retain_2d = bool(self.two_d_retention_cfg)
-        if self.retain_2d:
-            if self.train_2d_only or not (supervise_2d_bbox and supervise_instance_consistency):
-                raise ValueError('2D retention requires 3D training with both 2D losses enabled')
-            unknown = set(self.two_d_retention_cfg) - {'checkpoint', 'detection_weight'}
-            if unknown or not self.two_d_retention_cfg.get('checkpoint'):
-                raise ValueError('2D retention requires checkpoint and optional detection_weight')
-            scale_retention_losses({}, float(self.two_d_retention_cfg.get('detection_weight', 1.0)))
-        self.use_vggt_2d_features = detection_pyramid_cfg is not None
-        if self.retain_2d and not self.use_vggt_2d_features:
-            raise ValueError('2D retention requires detection_pyramid_cfg')
-        if self.use_vggt_2d_features and not (self.train_2d_only or self.retain_2d):
-            raise ValueError('VGGT 2D features require pretraining or joint 2D retention')
-
-        bbox_head.update(train_cfg=train_cfg)
-        bbox_head.update(test_cfg=test_cfg)
-        self.bbox_head = MODELS.build(bbox_head)
+        self.bbox_head = MODELS.build(dict(
+            bbox_head, train_cfg=train_cfg, test_cfg=test_cfg))
+        self.query_embedding = nn.Parameter(
+            initialize_query_embeddings(num_queries, token_dim))
+        self.initial_center_head = nn.Linear(token_dim, 3)
+        self.initial_log_size_head = nn.Linear(token_dim, 3)
 
         self.vggt_encoder = VGGTOmega()
-        self.vggt_encoder.load_state_dict(
-            torch.load(vggt_omega_checkpoint, map_location='cpu', weights_only=True)
-        )
+        self.vggt_encoder.load_state_dict(torch.load(
+            vggt_omega_checkpoint, map_location='cpu', weights_only=True))
         dense_head = self.vggt_encoder.dense_head
         if self.vggt_encoder.camera_head is None or dense_head is None:
             raise ValueError('VGGT camera and dense heads are required')
-        self.vggt_encoder.to(device)
 
         self.supervise_camera_head = bool(supervise_camera_head)
         self.camera_loss_cfg = dict(VGGT_CAMERA_LOSS_DEFAULTS)
         if camera_loss_cfg is not None:
             unknown_keys = set(camera_loss_cfg) - set(self.camera_loss_cfg)
             if unknown_keys:
-                raise ValueError(
-                    'Unknown camera_loss_cfg keys: '
-                    f'{sorted(unknown_keys)}')
+                raise ValueError(f'Unknown camera_loss_cfg keys: {sorted(unknown_keys)}')
             self.camera_loss_cfg.update(camera_loss_cfg)
-        self.vggt_lora_summary = configure_vggt_lora(
+        lora_summary = configure_vggt_lora(
             self.vggt_encoder.aggregator, vggt_lora_cfg)
-        log_vggt_lora_summary(self.vggt_lora_summary, vggt_lora_cfg)
-        self.vggt_lora_enabled = bool(
-            self.vggt_lora_summary.replaced_modules)
-        self._configure_vggt_trainability(training=self.training)
+        log_vggt_lora_summary(lora_summary, vggt_lora_cfg)
+        self.vggt_lora_enabled = bool(lora_summary.replaced_modules)
+        self._configure_vggt_trainability(self.training)
 
-        retention_state = None
-        if self.retain_2d:
-            retention_state = read_2d_checkpoint(
-                self.two_d_retention_cfg['checkpoint'], vggt_lora_cfg,
-                g_dino_cfg['semantic_classes'], detection_pyramid_cfg,
-                scene_query_exchange_cfg)
-
-        # gdino encoder
-        self.semantic_encoder = GroundingDINOSemanticEncoder(
-            config=g_dino_cfg['grounding_dino_config'],
-            checkpoint=g_dino_cfg['grounding_dino_checkpoint'],
-            classes=g_dino_cfg['semantic_classes'],
-            cross_view_checkpointing=g_dino_cfg.get(
-                'cross_view_checkpointing', True),
-            supervise_2d_bbox=supervise_2d_bbox,
-            pretrain_2d_only=self.train_2d_only,
-            reconstruction_depth_loss_weight=(
-                reconstruction_depth_loss_weight),
-            reconstruction_point_loss_weight=(
-                reconstruction_point_loss_weight),
-            supervise_instance_consistency=(
-                supervise_instance_consistency),
-            instance_consistency_cfg=instance_consistency_cfg,
-            scene_query_exchange_cfg=scene_query_exchange_cfg,
-            supervise_confident_query_depth=(
-                supervise_confident_query_depth),
-            confident_query_depth_cfg=confident_query_depth_cfg,
-            freeze_2d_modules=self.retain_2d,
-            pretrained_state_dict=retention_state)
-        semantic_query_dims = self.semantic_encoder.model.embed_dims
-        reconstruction_query_dims = resolve_reconstruction_query_dims(
-            self.semantic_encoder)
-        object_head_cfg = dict(reconstruction_object_head_cfg or {})
-        object_head_cfg.setdefault('semantic_dims', semantic_query_dims)
-        object_head_cfg.setdefault(
-            'num_classes', len(g_dino_cfg['semantic_classes']))
-        self.reconstruction_object_head = ReconstructionObjectHead(
-            query_dims=reconstruction_query_dims, **object_head_cfg)
-        if reconstruction_query_dims != token_dim:
-            raise ValueError(
-                'Fused reconstruction queries must match decoder dimensions')
-
-        # detection decoder
+        self.feature_projector = VGGTFeatureProjector(
+            dense_head=dense_head,
+            dim_in=dense_head.norm.normalized_shape[0],
+            out_channels=[token_dim] * len(dense_head.intermediate_layer_idx))
         self.decoder = GeometryAwareDeformableDecoder(
             embed_dims=token_dim,
             num_layers=decoder_cfg['dec_nlayers'],
             num_heads=decoder_cfg['dec_nhead'],
             feedforward_channels=decoder_cfg['dec_ffn_dim'],
-            num_feature_levels=4,
+            num_feature_levels=len(dense_head.intermediate_layer_idx),
             num_points=deformable_num_points,
             dropout=decoder_cfg['dec_dropout'])
-
-        self.feature_projector = VGGTFeatureProjector(
-            dense_head=dense_head,
-            dim_in=dense_head.norm.normalized_shape[0],
-            out_channels=[token_dim] * len(
-                dense_head.intermediate_layer_idx))
-
-        self.detection_feature_projector = None
-        if self.use_vggt_2d_features:
-            self.detection_feature_projector = VGGTDetectionPyramid(
-                dense_head=dense_head, **dict(detection_pyramid_cfg))
-        uses_external = getattr(
-            self.semantic_encoder.model.backbone, 'requires_external_features', False)
-        if uses_external != self.use_vggt_2d_features:
-            raise ValueError(
-                'ExternalFeatureBackbone and 2D detection_pyramid_cfg '
-                'must be enabled together')
-
-        if self.retain_2d:
-            if self.semantic_encoder.model.reconstruction_decoder is None:
-                raise ValueError('Joint training must preserve the 3D reconstruction decoder')
-            restore_vggt_2d_components(
-                self.vggt_encoder, self.detection_feature_projector, retention_state)
-            self.detection_feature_projector.requires_grad_(False)
-            self.detection_feature_projector.eval()
-        del retention_state
-
-        self.train_cfg = train_cfg
-        self.test_cfg = test_cfg
-
-        self.num_queries = num_queries
-        aggregation_cfg = dict(instance_aggregation_cfg or {})
-        aggregation_enabled = aggregation_cfg.pop(
-            'enabled', instance_aggregation_cfg is not None)
-        self.instance_aggregator = (
-            InstanceQueryAggregator(**aggregation_cfg)
-            if aggregation_enabled else None)
-        reconstruction_nms_cfg = dict(reconstruction_nms_cfg or {})
-        unknown_nms_keys = set(reconstruction_nms_cfg) - {
-            'iou_thr', 'foreground_score_thr'}
-        if unknown_nms_keys:
-            raise ValueError(
-                f'Unknown reconstruction NMS keys: {sorted(unknown_nms_keys)}')
-        self.reconstruction_nms_iou_thr = float(
-            reconstruction_nms_cfg.get('iou_thr', 0.25))
-        self.reconstruction_foreground_score_thr = float(
-            reconstruction_nms_cfg.get('foreground_score_thr', 0.1))
-        self.test_only_last_layer = test_only_last_layer
-
         self.pos_embedding = PositionEmbeddingCoordsSine(
-            d_pos=token_dim, pos_type=position_embedding, normalize=False
-        )
+            d_pos=token_dim, pos_type=position_embedding, normalize=False)
         self.query_projection = GenericMLP(
-            input_dim=token_dim,
-            hidden_dims=[token_dim],
-            output_dim=token_dim,
-            use_conv=True,
-            output_use_activation=True,
-            hidden_use_bias=True,
-        )
-        self.if_mix_precision = if_mix_precision
-        if gt_points_dir is None:
-            raise ValueError('VGGT GT inverse alignment requires gt_points_dir')
+            input_dim=token_dim, hidden_dims=[token_dim], output_dim=token_dim,
+            use_conv=True, output_use_activation=True, hidden_use_bias=True)
         self.gt_points_dir = Path(gt_points_dir)
-        self.prediction_visualization = bool(prediction_visualization)
-        self.prediction_visualization_dir = Path(prediction_visualization_dir)
-        self.prediction_visualization_score_thr = float(
-            prediction_visualization_score_thr)
         self._vggt_gt_scale_cache = {}
-        if self.train_2d_only:
-            self._configure_2d_pretrain_trainability()
-
-    def _configure_2d_pretrain_trainability(self):
-        frozen_modules = (
-            self.feature_projector,
-            self.reconstruction_object_head,
-            self.decoder, self.bbox_head,
-            self.pos_embedding, self.query_projection)
-        for module in frozen_modules:
-            module.requires_grad_(False)
-            module.eval()
-
-        if self.use_vggt_2d_features:
-            self.detection_feature_projector.requires_grad_(True)
-            self.detection_feature_projector.train(self.training)
-        else:
-            self.vggt_encoder.requires_grad_(False)
-            self.vggt_encoder.eval()
 
     def _configure_vggt_trainability(self, training):
         self.vggt_encoder.requires_grad_(False)
         self.vggt_encoder.eval()
-        if self.train_2d_only and not self.use_vggt_2d_features:
-            return
         if self.vggt_lora_enabled:
             enable_lora_parameters(self.vggt_encoder.aggregator)
-            self.vggt_encoder.aggregator.train(bool(training))
-        if self.train_2d_only:
-            return
+            self.vggt_encoder.aggregator.train(training)
         camera_head = self.vggt_encoder.camera_head
         camera_head.requires_grad_(self.supervise_camera_head)
-        camera_head.train(bool(training and self.supervise_camera_head))
+        camera_head.train(training and self.supervise_camera_head)
 
     def train(self, mode=True):
         super().train(mode)
-        self._configure_vggt_trainability(training=mode)
-        if self.train_2d_only:
-            self._configure_2d_pretrain_trainability()
-        elif self.retain_2d:
-            self.detection_feature_projector.eval()
+        self._configure_vggt_trainability(mode)
         return self
 
-    def extract_feat(self, batch_inputs_dict: dict,
-                     batch_data_samples: SampleList, mode):
+    def extract_feat(self, batch_inputs_dict: dict):
+        images = batch_inputs_dict['imgs'].float().div(255.0)
         keep_graph = self.training and self.vggt_lora_enabled
-        with vggt_feature_grad_context(keep_graph):
-            # The data preprocessor converts raw BGR uint8 images to RGB without
-            # normalization. VGGT-Omega expects RGB values in [0, 1].
-            img = batch_inputs_dict['imgs'].float().div(255.0)
-            with autocast(img.device):
-                aggregated_tokens_list, ps_idx = self.vggt_encoder.aggregator(
-                    img)
-                return aggregated_tokens_list, ps_idx, img
-
-    def _extract_2d_detection_features(self, batch_inputs_dict,
-                                       batch_data_samples, mode):
-        tokens, patch_start, images = self.extract_feat(
-            batch_inputs_dict, batch_data_samples, mode)
-        return self.detection_feature_projector(tokens, images, patch_start)
+        with vggt_feature_grad_context(keep_graph), autocast(images.device):
+            tokens, patch_start = self.vggt_encoder.aggregator(images)
+        return tokens, patch_start, images
 
     def _load_axis_aligned_gt_points(self, metadata):
         lidar_path = Path(metadata['lidar_path'])
@@ -372,393 +185,76 @@ class IGDet(Base3DDetector):
             scales.append(self._vggt_gt_scale_cache[cache_key])
         return reference.new_tensor(scales, dtype=torch.float32)
 
-    def _build_projection_cameras(self, vggt_token_list, ps_idx, images,
-                                  batch_inputs_dict, batch_data_samples,
-                                  return_pose_encoding=False):
-        cached_tokens = [
-            token.contiguous() if token is not None else None
-            for token in vggt_token_list
-        ]
-        camera_grad_enabled = (
-            self.supervise_camera_head and self.training
-            and torch.is_grad_enabled())
-        with torch.set_grad_enabled(camera_grad_enabled):
-            with autocast(images.device, enabled=False):
-                pose_encoding = self.vggt_encoder.camera_head(
-                    cached_tokens, patch_token_start=ps_idx)
-
+    def _build_projection_cameras(self, tokens, patch_start, images):
+        cached_tokens = [token.contiguous() if token is not None else None
+                         for token in tokens]
+        camera_grad_enabled = (self.supervise_camera_head and self.training
+                               and torch.is_grad_enabled())
+        with torch.set_grad_enabled(camera_grad_enabled), autocast(
+                images.device, enabled=False):
+            pose_encoding = self.vggt_encoder.camera_head(
+                cached_tokens, patch_token_start=patch_start)
         with torch.no_grad(), autocast(images.device, enabled=False):
             extrinsics, intrinsics = encoding_to_camera(
                 pose_encoding.detach(), images.shape[-2:])
-        scene_scale = self._resolve_vggt_gt_scale(
-            batch_inputs_dict, batch_data_samples, images)
-
-        intrinsics = intrinsics.float()
         if not torch.isfinite(intrinsics).all():
             raise FloatingPointError('VGGT intrinsics contain non-finite values')
-        batch_inputs_dict['vggt_gt_scale'] = scene_scale.detach()
-        batch_inputs_dict['vggt_raw_extrinsics'] = extrinsics.detach()
-        batch_inputs_dict['vggt_intrinsics'] = intrinsics.detach()
-        del cached_tokens
-        cameras = (extrinsics.detach(), intrinsics.detach())
-        if return_pose_encoding:
-            return cameras + (pose_encoding,)
-        return cameras
+        return extrinsics, intrinsics, pose_encoding
 
-    def _select_reconstruction_boxes(self, reconstruction_outputs, images,
-                                     batch_data_samples,
-                                     batch_inputs_dict):
-        batch_size, num_views = images.shape[:2]
-        from mmengine.logging import MMLogger
-        query_count = reconstruction_outputs['bbox_scores'].shape[1]
-        candidate_shape = (batch_size, num_views, query_count, 3)
-        candidate_centers_vggt = reconstruction_outputs[
-            'bbox_centers_vggt'].reshape(candidate_shape)
-        candidate_sizes_vggt = reconstruction_outputs[
-            'bbox_sizes_vggt'].reshape(candidate_shape)
-        candidate_centers_aligned = denormalize_vggt_gt_points(
-            candidate_centers_vggt.detach(),
-            batch_inputs_dict['pose_matrix'],
-            batch_inputs_dict['axis_align_matrix'],
-            batch_inputs_dict['vggt_gt_scale'])
-        scene_scale = torch.as_tensor(
-            batch_inputs_dict['vggt_gt_scale'], device=images.device,
-            dtype=torch.float32).reshape(batch_size)
-        selection_outputs = dict(reconstruction_outputs)
-        selection_outputs['nms_centers_aligned'] = (
-            candidate_centers_aligned.reshape(
-                batch_size * num_views, query_count, 3))
-        selection_outputs['nms_sizes_aligned'] = (
-            candidate_sizes_vggt.detach()
-            * scene_scale[:, None, None, None]).reshape(
-                batch_size * num_views, query_count, 3)
-        selection_outputs['fallback_size_vggt'] = (
-            torch.ones(batch_size, 3, device=images.device) /
-            scene_scale[:, None])
-        selected = select_reconstruction_boxes(
-            selection_outputs,
-            batch_size=batch_size,
-            num_views=num_views,
-            num_queries=self.num_queries,
-            nms_iou_thr=self.reconstruction_nms_iou_thr,
-            logger=MMLogger.get_current_instance(),
-            scene_ids=[sample.metainfo.get('scene_id', index)
-                       for index, sample in enumerate(batch_data_samples)],
-            foreground_score_thr=self.reconstruction_foreground_score_thr)
-        if self.instance_aggregator is not None:
-            anchor_centers_aligned = denormalize_vggt_gt_points(
-                selected['query_xyz_vggt'][:, None].detach(),
-                batch_inputs_dict['pose_matrix'],
-                batch_inputs_dict['axis_align_matrix'],
-                batch_inputs_dict['vggt_gt_scale'])[:, 0]
-            selected = self.instance_aggregator(
-                selected, selection_outputs, num_views,
-                anchor_centers_aligned, scene_scale)
-        candidate_centers_vggt = reconstruction_outputs[
-            'bbox_centers_vggt'].reshape(
-                batch_size, num_views * query_count, 3)
-        candidate_sizes_vggt = reconstruction_outputs[
-            'bbox_sizes_vggt'].reshape_as(candidate_centers_vggt)
-        reconstruction_points_vggt = reconstruction_outputs[
-            'points_vggt'].reshape(
-                batch_size, num_views * query_count, 3)
-        class_scores_2d = reconstruction_outputs['class_scores_2d'].reshape(
-            batch_size, num_views * query_count, -1)
-        foreground_scores_2d, foreground_labels_2d = (
-            class_scores_2d.max(dim=-1))
-        selected['diagnostics'] = []
-        for index in range(batch_size):
-            valid = selected['candidate_valid_mask'][index]
-            fallback = selected['fallback_mask'][index]
-            real = ~fallback
-            selected['diagnostics'].append(dict(
-            reconstruction_points_vggt=(
-                reconstruction_points_vggt[index].detach()),
-            reconstruction_scores=foreground_scores_2d[index].detach(),
-            reconstruction_labels=foreground_labels_2d[index].detach(),
-            boxes_before_nms_vggt=torch.cat([
-                candidate_centers_vggt[index][valid],
-                candidate_sizes_vggt[index][valid]], dim=-1).detach(),
-            labels_before_nms=reconstruction_outputs['bbox_labels'].reshape(
-                batch_size, num_views * query_count)[index][valid].detach(),
-            boxes_after_nms_vggt=torch.cat([
-                selected['query_xyz_vggt'][index][real],
-                selected['query_size_vggt'][index][real]], dim=-1).detach(),
-            labels_after_nms=selected['labels'][index][real].detach(),
-            fallback_boxes_vggt=torch.cat([
-                selected['query_xyz_vggt'][index][fallback],
-                selected['query_size_vggt'][index][fallback]], dim=-1).detach()))
-        return selected
+    def _initial_queries(self, batch_size):
+        query = self.query_embedding
+        normalized = F.layer_norm(query, (query.shape[-1],))
+        centers = self.initial_center_head(normalized).float()
+        log_sizes = self.initial_log_size_head(normalized).float()
+        sizes = log_sizes.clamp(*self.bbox_head.size_logit_range).exp()
+        return tuple(value.unsqueeze(0).expand(batch_size, -1, -1)
+                     for value in (query, centers, sizes))
 
-    def _predict_reconstruction_objects(self, reconstruction_outputs):
-        predictions = self.reconstruction_object_head(
-            reconstruction_outputs['reconstruction_query'],
-            reconstruction_outputs['detection_query_2d'],
-            reconstruction_outputs['points_vggt'])
-        outputs = dict(reconstruction_outputs)
-        outputs.update(predictions)
-        return outputs
-
-    def _compute_reconstruction_object_losses(
-            self, reconstruction_outputs, batch_data_samples, num_views,
-            batch_inputs_dict):
-        matches = reconstruction_outputs.get('reconstruction_matches')
-        if matches is None:
-            raise RuntimeError(
-                'Object reconstruction supervision requires 2D matches')
-        losses, _ = self.reconstruction_object_head.loss(
-            reconstruction_outputs, matches, batch_data_samples, num_views,
-            first_frame_pose=batch_inputs_dict['pose_matrix'],
-            axis_align_matrix=batch_inputs_dict['axis_align_matrix'],
-            scene_scale=batch_inputs_dict['vggt_gt_scale'])
-        return losses
-
-    def get_box_features(self, feature_maps, batch_inputs_dict, images,
-                         query_xyz_vggt, query, raw_extrinsics, intrinsics):
-        query_xyz_vggt = query_xyz_vggt.to(
-            device=images.device, dtype=images.dtype)
-        query = query.to(device=images.device, dtype=feature_maps[0].dtype)
-        batch_inputs_dict['query_xyz_vggt'] = query_xyz_vggt
-        return self.decoder(
-            query,
-            feature_maps,
-            query_xyz_vggt,
-            raw_extrinsics,
-            intrinsics,
-            images.shape[-2:],
-            self.pos_embedding,
-            self.query_projection,
-            self.bbox_head.center_heads)
+    def _decode_scene(self, batch_inputs_dict, batch_data_samples):
+        tokens, patch_start, images = self.extract_feat(batch_inputs_dict)
+        feature_maps = self.feature_projector(tokens, images, patch_start)
+        extrinsics, intrinsics, pose_encoding = self._build_projection_cameras(
+            tokens, patch_start, images)
+        batch_inputs_dict['vggt_gt_scale'] = self._resolve_vggt_gt_scale(
+            batch_inputs_dict, batch_data_samples, images)
+        query, centers, sizes = self._initial_queries(images.shape[0])
+        features, refined_centers = self.decoder(
+            query.to(feature_maps[0].dtype), feature_maps, centers,
+            extrinsics, intrinsics, images.shape[-2:], self.pos_embedding,
+            self.query_projection, self.bbox_head.center_heads)
+        return features, refined_centers, sizes, pose_encoding, images.shape[-2:]
 
     def loss(self, batch_inputs_dict: dict, batch_data_samples: SampleList,
-             **kwargs) -> Union[dict, list]:
-        if self.train_2d_only:
-            feature_kwargs = {}
-            if self.use_vggt_2d_features:
-                feature_kwargs['external_img_feats'] = (
-                    self._extract_2d_detection_features(
-                        batch_inputs_dict, batch_data_samples, 'train'))
-            semantic_losses = self.semantic_encoder.loss(
-                batch_inputs_dict['imgs'],
-                batch_data_samples,
-                return_reconstruction=False, **feature_kwargs)
-            return {f'gdino_{name}': value
-                    for name, value in semantic_losses.items()}
-
-        vggt_token_list, ps_idx, img = self.extract_feat(
-            batch_inputs_dict, batch_data_samples, 'train')
-        vggt_feature_maps = self.feature_projector(
-            vggt_token_list, img, ps_idx)
-        raw_extrinsics, intrinsics, pose_encoding = (
-            self._build_projection_cameras(
-                vggt_token_list, ps_idx, img, batch_inputs_dict,
-                batch_data_samples, return_pose_encoding=True))
-        feature_kwargs = {}
-        if self.retain_2d:
-            feature_kwargs['external_img_feats'] = self.detection_feature_projector(
-                vggt_token_list, img, ps_idx)
-        semantic_losses, _, reconstruction_outputs = (
-            self.semantic_encoder.loss(
-                batch_inputs_dict['imgs'],
-                batch_data_samples,
-                vggt_feature_maps=vggt_feature_maps,
-                vggt_extrinsics=raw_extrinsics,
-                vggt_intrinsics=intrinsics,
-                gt_depths_vggt=batch_inputs_dict['gt_depths_vggt'],
-                gt_depth_valid_masks=(
-                    batch_inputs_dict['gt_depth_valid_masks']),
-                vggt_gt_scale=batch_inputs_dict['vggt_gt_scale'],
-                return_reconstruction=True, **feature_kwargs))
-        if self.retain_2d:
-            semantic_losses = scale_retention_losses(
-                semantic_losses, float(self.two_d_retention_cfg.get('detection_weight', 1.0)))
-        losses = {f'gdino_{name}': value
-                  for name, value in semantic_losses.items()}
+             **kwargs) -> dict:
+        features, centers, sizes, pose_encoding, image_shape = self._decode_scene(
+            batch_inputs_dict, batch_data_samples)
+        losses = {}
         if self.supervise_camera_head:
             losses.update(compute_vggt_camera_loss(
-                pose_encoding,
-                batch_inputs_dict['gt_extrinsics_vggt'],
+                pose_encoding, batch_inputs_dict['gt_extrinsics_vggt'],
                 batch_inputs_dict['gt_intrinsics'],
-                batch_inputs_dict['gt_depth_valid_masks'],
-                img.shape[-2:],
+                batch_inputs_dict['gt_depth_valid_masks'], image_shape,
                 **self.camera_loss_cfg))
-        reconstruction_outputs = self._predict_reconstruction_objects(
-            reconstruction_outputs)
-        object_losses = self._compute_reconstruction_object_losses(
-            reconstruction_outputs, batch_data_samples, img.shape[1],
-            batch_inputs_dict)
-        losses.update({f'gdino_{name}': value
-                       for name, value in object_losses.items()})
-        selected = self._select_reconstruction_boxes(
-            reconstruction_outputs, img, batch_data_samples,
-            batch_inputs_dict)
-        query_xyz_vggt = selected['query_xyz_vggt']
-        query_size_vggt = selected['query_size_vggt']
-        query = selected['detection_query']
-        box_features, refined_query_xyz = self.get_box_features(
-            vggt_feature_maps, batch_inputs_dict, img, query_xyz_vggt, query,
-            raw_extrinsics, intrinsics)
         detection_losses = self.bbox_head.loss(
-            box_features,
-            batch_data_samples,
-            batch_inputs_dict,
-            refined_query_xyz=refined_query_xyz,
-            initial_query_sizes=query_size_vggt,
-            **kwargs)
+            features, batch_data_samples, batch_inputs_dict,
+            refined_query_xyz=centers, initial_query_sizes=sizes, **kwargs)
         losses.update({f'igdet_{name}': value
                        for name, value in detection_losses.items()})
-
         return losses
 
     def predict(self, batch_inputs_dict: dict, batch_data_samples: SampleList,
                 **kwargs) -> SampleList:
+        features, centers, sizes, _, _ = self._decode_scene(
+            batch_inputs_dict, batch_data_samples)
+        predictions = self.bbox_head.predict(
+            features, batch_data_samples, batch_inputs_dict,
+            refined_query_xyz=centers, initial_query_sizes=sizes, **kwargs)
+        return self.add_pred_to_datasample(batch_data_samples, predictions)
 
-        if self.train_2d_only:
-            feature_kwargs = {}
-            if self.use_vggt_2d_features:
-                feature_kwargs['external_img_feats'] = (
-                    self._extract_2d_detection_features(
-                        batch_inputs_dict, batch_data_samples, 'test'))
-            return self.semantic_encoder.predict_scene_2d(
-                batch_inputs_dict['imgs'], batch_data_samples, **feature_kwargs)
-
-        vggt_token_list, ps_idx, img = self.extract_feat(
-            batch_inputs_dict, batch_data_samples, 'test')
-        vggt_feature_maps = self.feature_projector(
-            vggt_token_list, img, ps_idx)
-        raw_extrinsics, intrinsics = self._build_projection_cameras(
-            vggt_token_list, ps_idx, img, batch_inputs_dict,
-            batch_data_samples)
-        feature_kwargs = {}
-        if self.retain_2d:
-            feature_kwargs['external_img_feats'] = self.detection_feature_projector(
-                vggt_token_list, img, ps_idx)
-        reconstruction_outputs, _ = (
-            self.semantic_encoder.predict_reconstruction(
-                batch_inputs_dict['imgs'], batch_data_samples,
-                vggt_feature_maps, raw_extrinsics, intrinsics, **feature_kwargs))
-        reconstruction_outputs = self._predict_reconstruction_objects(
-            reconstruction_outputs)
-        selected = self._select_reconstruction_boxes(
-            reconstruction_outputs, img, batch_data_samples,
-            batch_inputs_dict)
-        query_xyz_vggt = selected['query_xyz_vggt']
-        query_size_vggt = selected['query_size_vggt']
-        query = selected['detection_query']
-        box_features, refined_query_xyz = self.get_box_features(
-            vggt_feature_maps, batch_inputs_dict, img, query_xyz_vggt, query,
-            raw_extrinsics, intrinsics)
-        results_list = self.bbox_head.predict(
-            box_features,
-            batch_data_samples,
-            batch_inputs_dict,
-            refined_query_xyz=refined_query_xyz,
-            initial_query_sizes=query_size_vggt,
-            **kwargs)
-        if self.prediction_visualization:
-            self._save_prediction_visualizations(
-                batch_data_samples, results_list, reconstruction_outputs,
-                num_views=img.shape[1],
-                cluster_diagnostics=selected['diagnostics'],
-                batch_inputs_dict=batch_inputs_dict)
-        predictions = self.add_pred_to_datasample(batch_data_samples,
-                                                  results_list)
-        return predictions
-
-    @torch.no_grad()
-    def _save_prediction_visualizations(self, batch_data_samples, results_list,
-                                        reconstruction_outputs, num_views,
-                                        cluster_diagnostics=None,
-                                        batch_inputs_dict=None):
-        del reconstruction_outputs, num_views
-        for batch_index, (sample, result) in enumerate(
-                zip(batch_data_samples, results_list)):
-            metadata = sample.metainfo
-            _, gt_points = self._load_axis_aligned_gt_points(metadata)
-            gt = sample.gt_instances_3d
-            scene_id = metadata.get('scene_id', f'scene_{batch_index}')
-            diagnostics = cluster_diagnostics[batch_index]
-            pose = self._matrix_item(
-                batch_inputs_dict['pose_matrix'], batch_index)[None]
-            axis_align = self._matrix_item(
-                batch_inputs_dict['axis_align_matrix'], batch_index)[None]
-            scene_scales = batch_inputs_dict['vggt_gt_scale']
-            scene_scale = scene_scales[batch_index:batch_index + 1]
-            reconstruction_points = denormalize_vggt_gt_points(
-                diagnostics['reconstruction_points_vggt'][None, None],
-                pose, axis_align, scene_scale)[0, 0]
-
-            def align_diagnostic_boxes(key):
-                boxes = diagnostics[key]
-                centers, sizes = denormalize_vggt_boxes(
-                    boxes[None, :, :3], boxes[None, :, 3:6],
-                    pose, axis_align, scene_scale)
-                return torch.cat([centers[0], sizes[0]], dim=-1)
-
-            boxes_before_nms = align_diagnostic_boxes(
-                'boxes_before_nms_vggt')
-            boxes_after_nms = align_diagnostic_boxes(
-                'boxes_after_nms_vggt')
-            fallback_boxes = align_diagnostic_boxes('fallback_boxes_vggt')
-            save_scene_reconstruction_visualizations(
-                    self.prediction_visualization_dir,
-                    scene_id,
-                    gt_points,
-                    gt.bboxes_3d, gt.labels_3d,
-                    reconstruction_points,
-                    diagnostics['reconstruction_labels'],
-                    boxes_before_nms,
-                    diagnostics['labels_before_nms'],
-                    boxes_after_nms,
-                    diagnostics['labels_after_nms'],
-                    fallback_boxes,
-                    result.bboxes_3d, result.labels_3d,
-                    class_colors=CLASS_COLORS)
-            from mmengine.logging import MMLogger
-            MMLogger.get_current_instance().info(
-                'Prediction visualization box counts: '
-                f'scene={scene_id} gt_boxes={len(gt.labels_3d)} '
-                f'reconstruction_before_nms='
-                f'{len(diagnostics["labels_before_nms"])} '
-                f'reconstruction_after_nms='
-                f'{len(diagnostics["labels_after_nms"])} '
-                f'fallback_boxes={len(diagnostics["fallback_boxes_vggt"])} '
-                f'final_detection_boxes={len(result.labels_3d)}')
-
-    def _forward(self, batch_inputs_dict: dict, batch_data_samples: SampleList,
-                 *args, **kwargs) -> Tuple[List[torch.Tensor]]:
-        if self.train_2d_only:
-            raise RuntimeError(
-                'Tensor mode is not supported during 2D pretraining')
-        vggt_token_list, ps_idx, img = self.extract_feat(
-            batch_inputs_dict, batch_data_samples, 'train')
-        vggt_feature_maps = self.feature_projector(
-            vggt_token_list, img, ps_idx)
-        raw_extrinsics, intrinsics = self._build_projection_cameras(
-            vggt_token_list, ps_idx, img, batch_inputs_dict,
-            batch_data_samples)
-
-        feature_kwargs = {}
-        if self.retain_2d:
-            feature_kwargs['external_img_feats'] = self.detection_feature_projector(
-                vggt_token_list, img, ps_idx)
-        reconstruction_outputs, _ = (
-            self.semantic_encoder.predict_reconstruction(
-                batch_inputs_dict['imgs'], batch_data_samples,
-                vggt_feature_maps, raw_extrinsics, intrinsics, **feature_kwargs))
-        reconstruction_outputs = self._predict_reconstruction_objects(
-            reconstruction_outputs)
-        selected = self._select_reconstruction_boxes(
-            reconstruction_outputs, img, batch_data_samples,
-            batch_inputs_dict)
-        query_xyz_vggt = selected['query_xyz_vggt']
-        query_size_vggt = selected['query_size_vggt']
-        query = selected['detection_query']
-        box_features, refined_query_xyz = self.get_box_features(
-            vggt_feature_maps, batch_inputs_dict, img, query_xyz_vggt, query,
-            raw_extrinsics, intrinsics)
-
-        results = self.bbox_head.forward(
-            box_features, batch_inputs_dict, refined_query_xyz,
-            initial_query_sizes=query_size_vggt)
-        return results
+    def _forward(self, batch_inputs_dict: dict,
+                 batch_data_samples: SampleList) -> dict:
+        features, centers, sizes, _, _ = self._decode_scene(
+            batch_inputs_dict, batch_data_samples)
+        return self.bbox_head(
+            features, batch_inputs_dict, refined_query_xyz=centers,
+            initial_query_sizes=sizes)

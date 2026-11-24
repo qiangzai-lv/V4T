@@ -10,18 +10,9 @@ env_cfg = dict(dist_cfg=dict(backend=_dist_backend_))
 
 custom_imports = dict(imports=['igdet'], allow_failed_imports=False)
 
-data_root = 'data/ScanNet_processed_v2/'
-scannet_ann_root = 'data/scannet_coco_v2_new/'
+data_root = 'data/ScanNet_processed_v2'
 gt_points_dir = f'{data_root}/points'
 vggt_omega_checkpoint = 'data/pretrain/vggt_omega_1b_512.pt'
-
-grounding_dino_config = 'configs/gdino/grounding_dino_vggt_joint_scannet.py'
-grounding_dino_checkpoint = 'data/pretrain/2d_sem_weight/epoch_1.pth'
-grounding_dino_classes = [
-    'cabinet', 'bed', 'chair', 'sofa', 'table', 'door', 'window', 'bookshelf',
-    'picture', 'counter', 'desk', 'curtain', 'refrigerator', 'shower curtain',
-    'toilet', 'sink', 'bathtub', 'garbage bin'
-]
 
 _token_dim_ = 512
 _decoder_layer_num = 4
@@ -38,69 +29,20 @@ model = dict(
         dropout=0.0,
         gradient_checkpointing=True,
         checkpoint_start_block=3),
-    # Must be a complete VGGT 2D checkpoint containing the detection pyramid.
-    detection_pyramid_cfg=dict(out_channels=256, norm_groups=32),
-    two_d_retention_cfg=dict(
-        checkpoint=grounding_dino_checkpoint,
-        detection_weight=0.1),
-    g_dino_cfg=dict(
-        grounding_dino_config=grounding_dino_config,
-        grounding_dino_checkpoint=grounding_dino_checkpoint,
-        semantic_classes=grounding_dino_classes),
     data_preprocessor=dict(
         type='IGDetDataPreprocessor',
         bgr_to_rgb=True,
         pad_size_divisor=16,
         pad_value=0),
-    decoder_cfg=dict(  # the same with 3detr
-        dec_dim=_token_dim_,
+    decoder_cfg=dict(
         dec_nhead=4,
         dec_ffn_dim=_token_dim_,
         dec_dropout=0.1,
         dec_nlayers=_decoder_layer_num
     ),
     deformable_num_points=4,
-    reconstruction_nms_cfg=dict(
-        iou_thr=0.7,
-        foreground_score_thr=0.1),
-    instance_aggregation_cfg=dict(
-        enabled=True,
-        similarity_thr=0.5,
-        iou_thr=0.4,
-        max_supports=8,
-        anchor_weight=0.5),
     gt_points_dir=gt_points_dir,
-    supervise_2d_bbox=True,
-    train_2d_only=False,
-    supervise_instance_consistency=True,
-    instance_consistency_cfg=dict(
-        embedding_dims=128,
-        temperature=0.1,
-        loss_weight=0.1,
-        background_max_iou=0.3,
-        background_ratio=2.0,
-        min_background=8,
-        max_background=32),
-    scene_query_exchange_cfg=dict(
-        enabled=True,
-        num_heads=8,
-        ffn_dims=1024,
-        residual_init=1e-3),
-    reconstruction_depth_loss_weight=5.0,
-    reconstruction_point_loss_weight=2.0,
-    reconstruction_object_head_cfg=dict(
-        hidden_dims=256,
-        instance_dims=128,
-        temperature=0.07,
-        instance_weight=0.2,
-        cls_weight=1.0,
-        center_weight=0.5,
-        size_weight=1.0,
-        giou_weight=0.5),
     supervise_camera_head=True,
-    prediction_visualization=False,
-    prediction_visualization_dir='work_dirs/igdet_visualizations',
-    prediction_visualization_score_thr=0.1,
     camera_loss_cfg=dict(
         weight=5.0,
         loss_type='l1',
@@ -109,15 +51,6 @@ model = dict(
         weight_rot=1.0,
         weight_focal=0.5,
         min_valid_points=100),
-    supervise_confident_query_depth=True,
-    confident_query_depth_cfg=dict(
-        score_thr=0.05,
-        loss_weight=5.0,
-        window_fraction=0.1,
-        min_window_size=2,
-        max_window_size=4,
-        abs_depth_tolerance=0.05,
-        rel_depth_tolerance=0.01),
     bbox_head=dict(
         type='IGDetHead',
         n_classes=18,
@@ -153,8 +86,6 @@ model = dict(
     ),
     num_queries=256,
     token_dim=_token_dim_,
-    test_only_last_layer=True,
-    if_mix_precision=True,
     train_cfg=dict(),
     test_cfg=dict(nms_pre=1000, iou_thr=.25, score_thr=.01)
 )
@@ -169,12 +100,8 @@ class_names = [
 ]
 
 train_collect_keys = [
-    'img', 'gt_bboxes_3d', 'gt_labels_3d', 'gt_instance_ids_3d',
-    'gt_instances_2d',
-    'pose_matrix', 'axis_align_matrix', 'gt_depths_vggt',
-    'gt_depth_valid_masks', 'gt_scene_points_vggt',
-    'gt_extrinsics_vggt', 'gt_c2w_vggt', 'gt_intrinsics',
-    'vggt_gt_scale'
+    'img', 'gt_bboxes_3d', 'gt_labels_3d', 'pose_matrix', 'axis_align_matrix',
+    'gt_depth_valid_masks', 'gt_extrinsics_vggt', 'gt_intrinsics', 'vggt_gt_scale'
 ]
 
 test_collect_keys = [
@@ -243,31 +170,15 @@ train_dataloader = dict(
         dataset=dict(
             type=dataset_type,
             data_root=data_root,
-            ann_file='scannet_infos_train_mvod_with_ids.pkl',
-            ann_file_2d=scannet_ann_root + 'keypoints_bbox_train.json',
+            ann_file='scannet_infos_train_mvod.pkl',
             pipeline=train_pipeline,
             modality=train_input_modality,
             test_mode=False,
             filter_empty_gt=True,
             box_type_3d='Depth',
-            metainfo=dict(CLASSES=class_names))))
+            metainfo=dict(classes=class_names))))
 
 backend_args = None
-
-test_pipeline_2d = [
-    dict(type='mmdet.LoadImageFromFile', backend_args=backend_args),
-    dict(
-        type='mmdet.Resize',
-        scale=(320, 240),
-        keep_ratio=True,
-        interpolation='bicubic'),
-    dict(type='mmdet.LoadAnnotations', with_bbox=True),
-    dict(
-        type='mmdet.PackDetInputs',
-        meta_keys=('img_id', 'img_path', 'ori_shape', 'img_shape',
-                   'scale_factor', 'text', 'custom_entities',
-                   'tokens_positive'))
-]
 
 val_dataloader = dict(
     batch_size=1,
@@ -278,7 +189,7 @@ val_dataloader = dict(
     dataset=dict(
         type='MultiViewScanNetDataset',
         data_root=data_root,
-        ann_file='scannet_infos_val_mvod_with_ids.pkl',
+        ann_file='scannet_infos_val_mvod.pkl',
         modality=test_input_modality,
         load_eval_anns=True,
         filter_empty_gt=False,

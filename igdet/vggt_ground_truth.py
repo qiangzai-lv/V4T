@@ -40,10 +40,8 @@ def mean_point_distance(points):
     return scale
 
 
-def normalize_aligned_geometry_to_first_camera(
-        points_aligned, selected_c2w_aligned,
-        scale_points_aligned=None):
-    """Normalize aligned ScanNet geometry like VGGT training targets."""
+def normalize_cameras_to_first_frame(points_aligned, selected_c2w_aligned):
+    """Use the first camera as the origin and normalize by mean point distance."""
     c2w = np.asarray(selected_c2w_aligned, dtype=np.float64)
     if c2w.ndim != 3 or c2w.shape[1:] != (4, 4) or len(c2w) == 0:
         raise ValueError('selected_c2w_aligned must have shape [V, 4, 4]')
@@ -51,22 +49,14 @@ def normalize_aligned_geometry_to_first_camera(
         raise ValueError('selected_c2w_aligned contains non-finite values')
 
     first_w2c = np.linalg.inv(c2w[0])
-    scale_source = (points_aligned if scale_points_aligned is None
-                    else scale_points_aligned)
-    scale_points_first = transform_points(scale_source, first_w2c)
-    scale = mean_point_distance(scale_points_first)
-    normalized_points = transform_points(points_aligned, first_w2c) / scale
+    scale = mean_point_distance(transform_points(points_aligned, first_w2c))
 
     normalized_extrinsics = []
     for camera_to_world in c2w:
         relative_w2c = np.linalg.inv(camera_to_world) @ c2w[0]
         relative_w2c[:3, 3] /= scale
         normalized_extrinsics.append(relative_w2c[:3])
-    return (
-        normalized_points.astype(np.float32),
-        np.asarray(normalized_extrinsics, dtype=np.float32),
-        np.float32(scale),
-    )
+    return np.asarray(normalized_extrinsics, dtype=np.float32), np.float32(scale)
 
 
 def load_and_resize_depth(path, output_shape, depth_scale=1000.0):
@@ -87,9 +77,8 @@ def load_and_resize_depth(path, output_shape, depth_scale=1000.0):
 
 
 def build_vggt_ground_truth(raw_points, axis_align_matrix, selected_c2w,
-                            depths_metric, gt_instances_2d,
-                            max_depth=30.0):
-    """Build GT-only first-camera normalized geometry for one scene."""
+                            depths_metric, max_depth=30.0):
+    """Build normalized camera targets and a valid-depth mask for one scene."""
     if not np.isfinite(max_depth) or max_depth <= 0:
         raise ValueError('max_depth must be finite and positive')
     axis_align = as_homogeneous(axis_align_matrix, 'axis_align_matrix')
@@ -99,65 +88,20 @@ def build_vggt_ground_truth(raw_points, axis_align_matrix, selected_c2w,
         raise ValueError('selected_c2w must have shape [V, 4, 4]')
     if len(selected_c2w) != len(depths_metric):
         raise ValueError('selected cameras and depth maps must share V')
-    if len(gt_instances_2d) != len(selected_c2w):
-        raise ValueError('2D instances and selected cameras must share V')
 
     points_aligned = transform_points(raw_points, axis_align)
-    c2w_aligned = np.einsum('ij,vjk->vik', axis_align, selected_c2w)
-    points_vggt, extrinsics_vggt, scale = (
-        normalize_aligned_geometry_to_first_camera(
-            points_aligned, c2w_aligned))
-    c2w_vggt = np.stack([
-        np.linalg.inv(as_homogeneous(extrinsic, 'normalized extrinsic'))
-        for extrinsic in extrinsics_vggt
-    ]).astype(np.float32)
+    c2w_aligned = axis_align @ selected_c2w
+    extrinsics_vggt, scale = normalize_cameras_to_first_frame(
+        points_aligned, c2w_aligned)
 
     depths_metric = np.asarray(depths_metric, dtype=np.float32)
     valid_depth = (
         np.isfinite(depths_metric)
         & (depths_metric > 0)
         & (depths_metric < max_depth))
-    depths_vggt = np.where(
-        valid_depth, depths_metric / scale, 0.0).astype(np.float32)
-
-    first_w2c_aligned = np.linalg.inv(c2w_aligned[0])
-    for instances in gt_instances_2d:
-        centers_aligned = np.asarray(
-            instances.get('centers_3d', np.empty((0, 3))),
-            dtype=np.float32).reshape(-1, 3)
-        center_depth = np.asarray(
-            instances.get('center_depth', np.empty((0,))),
-            dtype=np.float32).reshape(-1)
-        if len(centers_aligned) != len(center_depth):
-            raise ValueError('2D centers and center depths must share N')
-        center_valid = np.isfinite(centers_aligned).all(axis=1)
-        center_depth_valid = (
-            np.isfinite(center_depth)
-            & (center_depth > 0)
-            & (center_depth < max_depth))
-        centers_vggt = np.full_like(centers_aligned, np.nan)
-        if center_valid.any():
-            centers_vggt[center_valid] = (
-                transform_points(
-                    centers_aligned[center_valid], first_w2c_aligned)
-                / scale).astype(np.float32)
-        center_depth_vggt = np.full_like(center_depth, np.nan)
-        center_depth_vggt[center_depth_valid] = (
-            center_depth[center_depth_valid] / scale)
-        instances['centers_3d_aligned'] = centers_aligned
-        instances['centers_3d_vggt'] = centers_vggt
-        instances['center_depth_metric'] = center_depth
-        instances['center_depth_vggt'] = center_depth_vggt
-        instances['center_3d_valid_mask'] = center_valid
-        instances['center_depth_valid_mask'] = center_depth_valid
-
     return {
-        'gt_scene_points_aligned': points_aligned.astype(np.float32),
-        'gt_scene_points_vggt': points_vggt,
-        'gt_depths_vggt': depths_vggt,
         'gt_depth_valid_masks': valid_depth,
         'gt_extrinsics_vggt': extrinsics_vggt,
-        'gt_c2w_vggt': c2w_vggt,
         'vggt_gt_scale': scale,
     }
 
@@ -191,8 +135,6 @@ class BuildVGGTGroundTruth(BaseTransform):
             axis_align_matrix=results['axis_align_matrix'],
             selected_c2w=results['gt_c2w_metric'],
             depths_metric=results['gt_depths_metric'],
-            gt_instances_2d=results.get('gt_instances_2d', [
-                {} for _ in results['gt_c2w_metric']]),
             max_depth=self.max_depth)
         results.update(targets)
         results['scene_id'] = str(scene_id)

@@ -99,7 +99,10 @@ class ProjectedDeformableCrossAttention(nn.Module):
         view_query = (query + query_pos)[:, None]
         view_scores = (view_query * attended).sum(dim=-1) / math.sqrt(channels)
         view_scores = view_scores.masked_fill(~valid_views, -torch.inf)
-        view_weights = torch.nan_to_num(view_scores.softmax(dim=1), nan=0.)
+        # Scene queries can start outside every camera. Skip all-masked softmax.
+        view_scores = torch.where(valid_views.any(dim=1, keepdim=True),
+                                  view_scores, 0.)
+        view_weights = view_scores.softmax(dim=1)
         return (view_weights[..., None] * attended).sum(dim=1)
 
 

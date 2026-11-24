@@ -49,29 +49,18 @@ def to_tensor(
         raise TypeError(f'type {type(data)} cannot be converted to tensor.')
 
 
-def _pack_multiview_2d_instances(view_instances):
-    packed = []
-    for instances in view_instances:
-        packed_instances = InstanceData()
-        for name, value in instances.items():
-            packed_instances[name] = to_tensor(value)
-        packed.append(packed_instances)
-    return packed
-
-
 @TRANSFORMS.register_module()
 class PackNeRFDetInputs(BaseTransform):
     INPUTS_KEYS = ['points', 'img']
     NERF_INPUT_KEYS = [
         'img', 'denorm_images', 'depth', 'lightpos', 'nerf_sizes', 'raydirs',
         'c2w', 'intrinsic', 'points', 'pose_matrix', 'axis_align_matrix',
-        'avg_distance', 'gt_depths_vggt', 'gt_depth_valid_masks',
-        'gt_scene_points_vggt', 'gt_extrinsics_vggt', 'gt_c2w_vggt',
+        'avg_distance', 'gt_depth_valid_masks', 'gt_extrinsics_vggt',
         'gt_intrinsics', 'vggt_gt_scale'
     ]
 
     INSTANCEDATA_3D_KEYS = [
-        'gt_bboxes_3d', 'gt_labels_3d', 'gt_instance_ids_3d',
+        'gt_bboxes_3d', 'gt_labels_3d',
         'attr_labels', 'depths', 'centers_2d'
     ]
     INSTANCEDATA_2D_KEYS = [
@@ -101,7 +90,7 @@ class PackNeRFDetInputs(BaseTransform):
                             'resize_img_shape', 'lidar2cam', 'ori_lidar2img',
                             'num_ref_frames', 'num_views', 'ego2global',
                             'axis_align_matrix', 'view_indices', 'scene_id',
-                            'view_img_ids', 'view_ori_shapes',
+                            'view_ori_shapes',
                             'view_img_shapes', 'view_scale_factors')
     ) -> None:
         self.keys = keys
@@ -273,7 +262,7 @@ class PackNeRFDetInputs(BaseTransform):
                 'proposals', 'gt_bboxes', 'gt_bboxes_ignore', 'gt_labels',
                 'gt_bboxes_labels', 'attr_labels', 'pts_instance_mask',
                 'pts_semantic_mask', 'centers_2d', 'depths', 'gt_labels_3d',
-                'gt_instance_ids_3d', 'pose_matrix', 'axis_align_matrix',
+                'pose_matrix', 'axis_align_matrix',
                 'avg_distance'
         ]:
             if key not in results:
@@ -298,9 +287,8 @@ class PackNeRFDetInputs(BaseTransform):
             results['gt_depths'] = to_tensor(results['gt_depths'])
 
         for key in (
-                'gt_depths_vggt', 'gt_depth_valid_masks',
-                'gt_scene_points_vggt', 'gt_extrinsics_vggt',
-                'gt_c2w_vggt', 'gt_intrinsics', 'vggt_gt_scale'):
+                'gt_depth_valid_masks', 'gt_extrinsics_vggt',
+                'gt_intrinsics', 'vggt_gt_scale'):
             if key in results and not isinstance(results[key], torch.Tensor):
                 results[key] = to_tensor(results[key])
 
@@ -310,11 +298,6 @@ class PackNeRFDetInputs(BaseTransform):
         gt_pts_seg = PointData()
         gt_nerf_images = InstanceData()
         gt_nerf_depths = InstanceData()
-        if 'gt_instances_2d' in self.keys:
-            data_sample.set_field(
-                _pack_multiview_2d_instances(
-                    results.get('gt_instances_2d', [])),
-                'gt_instances_2d')
 
         data_metas = {}
         for key in self.meta_keys:
@@ -359,8 +342,6 @@ class PackNeRFDetInputs(BaseTransform):
                         gt_instances['labels'] = results[key]
                     else:
                         gt_instances[self._remove_prefix(key)] = results[key]
-                elif key == 'gt_instances_2d':
-                    continue
                 elif key in self.SEG_KEYS:
                     gt_pts_seg[self._remove_prefix(key)] = results[key]
                 else:
