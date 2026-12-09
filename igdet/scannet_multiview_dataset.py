@@ -88,10 +88,15 @@ class MultiViewScanNetDataset(Det3DDataset):
         info['camrotc2w'] = []
         info['lightpos'] = []
         # load img and depth_img
+        if len(info['img_paths']) != len(info['lidar2cam']):
+            raise ValueError(f'{scene_id}: image and camera counts differ')
         for i in range(len(info['img_paths'])):
             img_filename = osp.join(self.data_root, info['img_paths'][i])
+            # ScanNet stores the pose files' C2W matrices under lidar2cam.
+            cam2world = info['lidar2cam'][i]
 
-            info['img_info'].append(dict(filename=img_filename))
+            info['img_info'].append(dict(filename=img_filename,
+                                         cam2world=cam2world))
             if 'depth_info' in info.keys():
                 if self.modality['use_neuralrecon_depth']:
                     info['depth_info'].append(
@@ -103,12 +108,11 @@ class MultiViewScanNetDataset(Det3DDataset):
                             image_path.parent / 'depth' /
                             f'{image_path.stem}.png')))
             # implement lidar_info in input.keys() in the future.
-            extrinsic = np.linalg.inv(
-                info['axis_align_matrix'] @ info['lidar2cam'][i])
+            extrinsic = np.linalg.inv(info['axis_align_matrix'] @ cam2world)
             info['lidar2img'].append(extrinsic.astype(np.float32))
             if self.modality['use_ray']:
                 c2w = (
-                    info['axis_align_matrix'] @ info['lidar2cam'][i]).astype(
+                    info['axis_align_matrix'] @ cam2world).astype(
                         np.float32)  # noqa
                 info['c2w'].append(c2w)
                 info['camrotc2w'].append(c2w[0:3, 0:3])

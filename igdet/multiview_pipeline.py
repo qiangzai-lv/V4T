@@ -44,7 +44,8 @@ class MultiViewPipeline(BaseTransform):
     def __init__(self,
                  transforms: dict,
                  n_images: int,
-                 loading: str = 'random'):
+                 loading: str = 'random',
+                 load_cameras: bool = False):
         if n_images <= 0:
             raise ValueError('n_images must be positive')
         if loading not in ('random', 'uniform'):
@@ -54,6 +55,7 @@ class MultiViewPipeline(BaseTransform):
         self.transforms = Compose(transforms)
         self.n_images = n_images
         self.loading = loading
+        self.load_cameras = load_cameras
 
     def _select_view_indices(self, num_views: int) -> np.ndarray:
         if num_views <= 0:
@@ -76,10 +78,19 @@ class MultiViewPipeline(BaseTransform):
         view_ori_shapes = []
         view_img_shapes = []
         view_scale_factors = []
+        if self.load_cameras:
+            intrinsics = np.asarray(results['lidar2img']['intrinsic'],
+                                    dtype=np.float32)
+            if intrinsics.shape not in ((3, 3), (4, 4)):
+                raise ValueError(
+                    'Expected shared RGB intrinsics of shape 3x3 or 4x4')
+            view_cam2world = []
+            view_intrinsics = []
         frame_metadata = {}
         for i in ids:
             view_index = int(i)
-            img_path = results['img_info'][view_index]['filename']
+            frame = results['img_info'][view_index]
+            img_path = frame['filename']
             frame_results = self.transforms(dict(img_path=img_path))
             if frame_results is None:
                 raise RuntimeError(f'Failed to load image: {img_path}')
@@ -95,6 +106,11 @@ class MultiViewPipeline(BaseTransform):
                 scale_factor = (
                     new_width / ori_width, new_height / ori_height)
             view_scale_factors.append(tuple(scale_factor[:4]))
+            if self.load_cameras:
+                view_cam2world.append(frame['cam2world'])
+                sx, sy = scale_factor[:2]
+                resize = np.array([sx, sy, 1.], dtype=np.float32)
+                view_intrinsics.append(intrinsics[:3, :3] * resize[:, None])
             extrinsics.append(
                 results['lidar2img']['extrinsic'][view_index])
             frame_metadata = {
@@ -109,5 +125,9 @@ class MultiViewPipeline(BaseTransform):
         results['view_ori_shapes'] = view_ori_shapes
         results['view_img_shapes'] = view_img_shapes
         results['view_scale_factors'] = view_scale_factors
+        if self.load_cameras:
+            results['view_cam2world'] = np.asarray(view_cam2world,
+                                                   dtype=np.float32)
+            results['view_intrinsics'] = np.stack(view_intrinsics)
         results['lidar2img']['extrinsic'] = extrinsics
         return results

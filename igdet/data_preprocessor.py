@@ -15,6 +15,8 @@ from torch.nn import functional as F
 from mmdet3d.models.data_preprocessors.utils import multiview_img_stack_batch
 from mmdet3d.registry import MODELS
 
+from .formating import CAMERA_INPUT_KEYS
+
 
 @MODELS.register_module()
 class IGDetDataPreprocessor(DetDataPreprocessor):
@@ -115,6 +117,12 @@ class IGDetDataPreprocessor(DetDataPreprocessor):
         for key in keys_to_check:
             if key in inputs.keys():
                 batch_inputs[key] = inputs[key]
+
+        for key in CAMERA_INPUT_KEYS:
+            if key in inputs:
+                value = inputs[key]
+                batch_inputs[key] = (torch.stack(value)
+                                     if isinstance(value, (list, tuple)) else value)
 
         return {'inputs': batch_inputs, 'data_samples': data_samples}
 

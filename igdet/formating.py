@@ -49,13 +49,16 @@ def to_tensor(
         raise TypeError(f'type {type(data)} cannot be converted to tensor.')
 
 
+CAMERA_INPUT_KEYS = ('view_cam2world', 'view_intrinsics', 'view_img_shapes')
+
+
 @TRANSFORMS.register_module()
 class PackNeRFDetInputs(BaseTransform):
     INPUTS_KEYS = ['points', 'img']
     NERF_INPUT_KEYS = [
         'img', 'denorm_images', 'depth', 'lightpos', 'nerf_sizes', 'raydirs',
         'c2w', 'intrinsic', 'points', 'pose_matrix', 'axis_align_matrix',
-        'avg_distance', 'vggt_gt_scale'
+        'avg_distance', 'vggt_gt_scale', *CAMERA_INPUT_KEYS
     ]
 
     INSTANCEDATA_3D_KEYS = [
@@ -325,7 +328,8 @@ class PackNeRFDetInputs(BaseTransform):
             if key in results:
                 # if key in self.INPUTS_KEYS:
                 if key in self.NERF_INPUT_KEYS:
-                    inputs[key] = results[key]
+                    inputs[key] = (to_tensor(np.asarray(results[key]))
+                                   if key in CAMERA_INPUT_KEYS else results[key])
                 elif key in self.NERF_3D_KEYS:
                     if key == 'gt_images':
                         gt_nerf_images[self._remove_prefix(key)] = results[key]

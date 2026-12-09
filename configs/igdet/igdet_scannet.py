@@ -15,7 +15,7 @@ gt_points_dir = f'{data_root}/points'
 vggt_omega_checkpoint = 'data/pretrain/vggt_omega_1b_512.pt'
 
 _token_dim_ = 512
-_decoder_layer_num = 4
+_decoder_layer_num = 6
 model = dict(
     type='IGDet',
     vggt_omega_checkpoint=vggt_omega_checkpoint,
@@ -91,8 +91,8 @@ class_names = [
 ]
 
 collect_keys = [
-    'img', 'gt_bboxes_3d', 'gt_labels_3d', 'pose_matrix',
-    'axis_align_matrix'
+    'img', 'gt_bboxes_3d', 'gt_labels_3d', 'axis_align_matrix',
+    'view_cam2world', 'view_intrinsics', 'view_img_shapes'
 ]
 
 input_modality = dict(
@@ -107,13 +107,13 @@ train_pipeline = [
     dict(
         type='MultiViewPipeline',
         n_images=40,
+        load_cameras=True,
         transforms=[
             dict(type='LoadImageFromFile', file_client_args=dict(backend='disk')),
             dict(type='Resize', scale=(320, 240), keep_ratio=True, interpolation='bicubic'),
         ],
         loading='random'
     ),
-    dict(type='LoadFirstFramePose'),
     dict(type='PackNeRFDetInputs', keys=collect_keys)
 ]
 
@@ -121,14 +121,14 @@ test_pipeline = [
     dict(type='LoadAnnotations3D'),
     dict(
         type='MultiViewPipeline',
-        n_images=128,
+        n_images=64,
+        load_cameras=True,
         transforms=[
             dict(type='LoadImageFromFile', file_client_args=dict(backend='disk')),
             dict(type='Resize', scale=(320, 240), keep_ratio=True, interpolation='bicubic'),
         ],
         loading='uniform'
     ),
-    dict(type='LoadFirstFramePose'),
     dict(type='PackNeRFDetInputs', keys=collect_keys)
 ]
 

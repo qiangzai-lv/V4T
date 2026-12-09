@@ -6,23 +6,25 @@ import torch.nn.functional as F
 from mmcv.ops import MultiScaleDeformableAttention
 
 
-def project_queries_to_views(query_xyz, extrinsics, intrinsics, image_shape):
-    rotation = extrinsics[..., :3, :3]
-    translation = extrinsics[..., :3, 3]
-    camera_points = torch.einsum(
-        'bvij,bqj->bvqi', rotation, query_xyz) + translation[:, :, None]
-    depth = camera_points[..., 2]
-    pixels = torch.einsum('bvij,bvqj->bvqi', intrinsics, camera_points)
-    pixels = pixels[..., :2] / depth[..., None].clamp_min(1e-5)
+def project_queries_to_views(query_xyz, extrinsics, intrinsics, image_shape,
+                             view_img_shapes=None):
+    with torch.autocast(device_type=query_xyz.device.type, enabled=False):
+        rotation = extrinsics[..., :3, :3].float()
+        translation = extrinsics[..., :3, 3].float()
+        camera_points = torch.einsum(
+            'bvij,bqj->bvqi', rotation, query_xyz.float()) + translation[:, :, None]
+        depth = camera_points[..., 2]
+        pixels = torch.einsum('bvij,bvqj->bvqi', intrinsics.float(), camera_points)
+        pixels = pixels[..., :2] / depth[..., None].clamp_min(1e-5)
 
-    height, width = image_shape
-    reference_points = pixels / pixels.new_tensor([width, height])
-    visible = depth > 1e-5
-    visible &= torch.isfinite(reference_points).all(dim=-1)
-    visible &= (reference_points[..., 0] >= 0)
-    visible &= (reference_points[..., 0] <= 1)
-    visible &= (reference_points[..., 1] >= 0)
-    visible &= (reference_points[..., 1] <= 1)
+        height, width = image_shape
+        canvas_wh = pixels.new_tensor([width, height])
+        reference_points = pixels / canvas_wh
+        # References address padded features, while visibility uses real pixels.
+        valid_wh = (canvas_wh if view_img_shapes is None else
+                    view_img_shapes.flip(-1).unsqueeze(-2))
+        visible = (depth > 1e-5) & torch.isfinite(pixels).all(dim=-1)
+        visible &= ((pixels >= 0) & (pixels < valid_wh)).all(dim=-1)
     return reference_points.permute(0, 2, 1, 3), visible.permute(0, 2, 1)
 
 
@@ -157,7 +159,8 @@ class GeometryAwareDeformableDecoder(nn.Module):
 
     def forward(self, query, feature_maps, query_xyz, extrinsics, intrinsics,
                 image_shape,
-                position_embedding, query_projection, center_branches):
+                position_embedding, query_projection, center_branches,
+                view_img_shapes=None):
         if len(center_branches) != len(self.layers):
             raise ValueError(
                 'Each decoder layer requires one center regression branch')
@@ -168,7 +171,7 @@ class GeometryAwareDeformableDecoder(nn.Module):
             query_pos = query_projection(
                 position_embedding(query_xyz, input_range=None)).transpose(1, 2)
             image_references, view_mask = project_queries_to_views(
-                query_xyz, extrinsics, intrinsics, image_shape)
+                query_xyz, extrinsics, intrinsics, image_shape, view_img_shapes)
             query = layer(
                 query, query_pos, feature_maps, image_references, view_mask)
             output = self.norm(query)

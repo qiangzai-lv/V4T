@@ -21,7 +21,6 @@ from igdet.vggt_lora import (
     configure_vggt_lora, enable_lora_parameters,
     log_vggt_lora_summary, vggt_feature_grad_context)
 from vggt_omega.models import VGGTOmega
-from vggt_omega.utils.pose_enc import encoding_to_camera
 
 
 def initialize_query_embeddings(num_queries: int, token_dim: int) -> torch.Tensor:
@@ -60,12 +59,14 @@ class IGDet(Base3DDetector):
         self.initial_center_head = nn.Linear(token_dim, 3)
         self.initial_log_size_head = nn.Linear(token_dim, 3)
 
+        # Keep the frozen Camera Head's parameter slots for old checkpoints.
+        # Projection uses only dataset calibration.
         self.vggt_encoder = VGGTOmega()
         self.vggt_encoder.load_state_dict(torch.load(
             vggt_omega_checkpoint, map_location='cpu', weights_only=True))
         dense_head = self.vggt_encoder.dense_head
-        if self.vggt_encoder.camera_head is None or dense_head is None:
-            raise ValueError('VGGT camera and dense heads are required')
+        if dense_head is None:
+            raise ValueError('Feature projection requires the VGGT dense head')
 
         lora_summary = configure_vggt_lora(
             self.vggt_encoder.aggregator, vggt_lora_cfg)
@@ -172,17 +173,62 @@ class IGDet(Base3DDetector):
         return reference.new_tensor(scales, dtype=torch.float32)
 
     @torch.no_grad()
-    def _build_projection_cameras(self, tokens, patch_start, images):
-        cached_tokens = [token.contiguous() if token is not None else None
-                         for token in tokens]
+    def _build_projection_cameras(self, batch_inputs_dict, batch_data_samples):
+        images = batch_inputs_dict['imgs']
+        batch_size, num_views = images.shape[:2]
+        if num_views == 0:
+            raise ValueError('At least one calibrated view is required')
+        shapes = {
+            'view_cam2world': (batch_size, num_views, 4, 4),
+            'view_intrinsics': (batch_size, num_views, 3, 3),
+            'view_img_shapes': (batch_size, num_views, 2),
+        }
+        cameras = {}
+        for key, shape in shapes.items():
+            value = batch_inputs_dict[key]
+            if value.shape != shape:
+                raise ValueError(
+                    f'{key} must have shape {shape}, got {tuple(value.shape)}')
+            cameras[key] = value.to(device=images.device, dtype=torch.float32)
+        cam2world = cameras['view_cam2world']
+        intrinsics = cameras['view_intrinsics']
+        view_shapes = cameras['view_img_shapes']
+
         with torch.autocast(device_type=images.device.type, enabled=False):
-            pose_encoding = self.vggt_encoder.camera_head(
-                cached_tokens, patch_token_start=patch_start)
-            extrinsics, intrinsics = encoding_to_camera(
-                pose_encoding, images.shape[-2:])
-        if not torch.isfinite(intrinsics).all():
-            raise FloatingPointError('VGGT intrinsics contain non-finite values')
-        return extrinsics, intrinsics
+            rotation = cam2world[..., :3, :3]
+            world_to_cam = rotation.transpose(-1, -2)
+            gram = world_to_cam @ rotation
+            identity = torch.eye(3, device=images.device, dtype=rotation.dtype)
+            handedness = (torch.cross(rotation[..., 0], rotation[..., 1], dim=-1)
+                          * rotation[..., 2]).sum(dim=-1)
+            valid = torch.isfinite(cam2world).all(dim=(-2, -1))
+            valid &= ((cam2world[..., 3, :] - cam2world.new_tensor([0, 0, 0, 1]))
+                      .abs().amax(dim=-1) <= 1e-3)
+            valid &= (gram - identity).abs().amax(dim=(-2, -1)) <= 1e-3
+            valid &= (handedness - 1.).abs() <= 1e-3
+            valid &= torch.isfinite(intrinsics).all(dim=(-2, -1))
+            valid &= (intrinsics[..., 0, 0] > 0) & (intrinsics[..., 1, 1] > 0)
+            valid &= ((intrinsics[..., 2, :] - intrinsics.new_tensor([0, 0, 1]))
+                      .abs().amax(dim=-1) <= 1e-5)
+            valid &= ((view_shapes > 0) & (view_shapes <= view_shapes.new_tensor(
+                images.shape[-2:]))).all(dim=-1)
+            if not valid.all():
+                batch_id, view_id = (~valid).nonzero()[0].tolist()
+                scene = batch_data_samples[batch_id].metainfo.get(
+                    'scene_id', batch_id)
+                raise ValueError(f'{scene}: invalid camera calibration for view {view_id}')
+
+            # The head and scene scale use the same reference pose as projection.
+            batch_inputs_dict['pose_matrix'] = cam2world[:, 0]
+            scale = self._resolve_vggt_gt_scale(
+                batch_inputs_dict, batch_data_samples, images)
+            batch_inputs_dict['vggt_gt_scale'] = scale
+            relative_rotation = world_to_cam @ rotation[:, :1]
+            centers = cam2world[..., :3, 3:]
+            relative_translation = world_to_cam @ (centers[:, :1] - centers)
+            relative_translation = relative_translation / scale.view(-1, 1, 1, 1)
+            extrinsics = torch.cat((relative_rotation, relative_translation), dim=-1)
+        return extrinsics, intrinsics, view_shapes
 
     def _initial_queries(self, batch_size):
         query = self.query_embedding
@@ -194,17 +240,16 @@ class IGDet(Base3DDetector):
                      for value in (query, centers, sizes))
 
     def _decode_scene(self, batch_inputs_dict, batch_data_samples):
+        extrinsics, intrinsics, view_shapes = self._build_projection_cameras(
+            batch_inputs_dict, batch_data_samples)
         tokens, patch_start, images = self.extract_feat(batch_inputs_dict)
         feature_maps = self.feature_projector(tokens, images, patch_start)
-        extrinsics, intrinsics = self._build_projection_cameras(
-            tokens, patch_start, images)
-        batch_inputs_dict['vggt_gt_scale'] = self._resolve_vggt_gt_scale(
-            batch_inputs_dict, batch_data_samples, images)
         query, centers, sizes = self._initial_queries(images.shape[0])
         features, refined_centers = self.decoder(
             query.to(feature_maps[0].dtype), feature_maps, centers,
             extrinsics, intrinsics, images.shape[-2:], self.pos_embedding,
-            self.query_projection, self.bbox_head.center_heads)
+            self.query_projection, self.bbox_head.center_heads,
+            view_img_shapes=view_shapes)
         return features, refined_centers, sizes
 
     def loss(self, batch_inputs_dict: dict, batch_data_samples: SampleList,
