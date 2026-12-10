@@ -34,6 +34,21 @@ def rope_apply(x: Tensor, sin: Tensor, cos: Tensor) -> Tensor:
     return (x * cos) + (rope_rotate_half(x) * sin)
 
 
+@torch.no_grad()
+def mean_key_attention(q: Tensor, k: Tensor, scale: float) -> Tensor:
+    """Average incoming attention over heads and query tokens."""
+    with torch.autocast(device_type=q.device.type, enabled=False):
+        per_frame = []
+        for frame_q, frame_k in zip(q.split(4), k.split(4)):
+            keys = frame_k.float().transpose(-1, -2)
+            total = keys.new_zeros((len(frame_q), keys.shape[-1]))
+            for query_chunk in frame_q.split(64, dim=-2):
+                logits = torch.matmul(query_chunk.float() * scale, keys)
+                total += logits.softmax(dim=-1).sum(dim=(1, 2))
+            per_frame.append(total / (q.shape[1] * q.shape[-2]))
+        return torch.cat(per_frame)
+
+
 class LinearKMaskedBias(nn.Linear):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -101,11 +116,18 @@ class SelfAttention(nn.Module):
         k = k.to(dtype=k_dtype)
         return q, k
 
-    def forward(self, x: Tensor, attn_bias=None, rope: Tensor = None) -> Tensor:
+    def forward(self, x: Tensor, attn_bias=None, rope: Tensor = None,
+                *, return_key_attention: bool = False):
         qkv = self.qkv(x)
-        attn_v = self.compute_attention(qkv=qkv, attn_bias=attn_bias, rope=rope)
+        attn_v = self.compute_attention(
+            qkv=qkv, attn_bias=attn_bias, rope=rope,
+            return_key_attention=return_key_attention)
+        if return_key_attention:
+            attn_v, key_attention = attn_v
         x = self.proj(attn_v)
         x = self.proj_drop(x)
+        if return_key_attention:
+            return x, key_attention
         return x
 
     def forward_list(self, x_list, attn_bias=None, rope_list=None) -> List[Tensor]:
@@ -120,7 +142,8 @@ class SelfAttention(nn.Module):
         x_flat = self.proj(x_flat)
         return uncat_with_shapes(x_flat, shapes, num_tokens)
 
-    def compute_attention(self, qkv: Tensor, attn_bias=None, rope=None) -> Tensor:
+    def compute_attention(self, qkv: Tensor, attn_bias=None, rope=None,
+                          *, return_key_attention: bool = False):
         assert attn_bias is None
         B, N, _ = qkv.shape
         C = self.qkv.in_features
@@ -134,8 +157,10 @@ class SelfAttention(nn.Module):
         if rope is not None:
             q, k = self.apply_rope(q, k, rope)
         x = torch.nn.functional.scaled_dot_product_attention(q, k, v)
-        x = x.transpose(1, 2)
-        return x.reshape([B, N, C])
+        x = x.transpose(1, 2).reshape(B, N, C)
+        if return_key_attention:
+            return x, mean_key_attention(q, k, self.scale)
+        return x
 
 
 class CausalSelfAttention(nn.Module):

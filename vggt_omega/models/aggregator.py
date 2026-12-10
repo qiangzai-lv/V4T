@@ -103,7 +103,8 @@ class Aggregator(nn.Module):
     def forward(
         self,
         images: torch.Tensor,
-    ) -> tuple[list[torch.Tensor | None], int]:
+        *, return_patch_attention: bool = False,
+    ):
         batch_size, num_frames, num_channels, height, width = images.shape
         if num_channels != 3:
             raise ValueError(f"Expected 3 input channels, got {num_channels}")
@@ -131,14 +132,27 @@ class Aggregator(nn.Module):
 
         outputs = []
         for block_idx in range(self.depth):
-            tokens, frame_tokens = self._run_block_pair(
-                tokens, batch_size, num_frames, num_tokens, embed_dim,
-                block_idx, frame_rope)
+            if block_idx == 0 and return_patch_attention:
+                frame_flat, key_attention = self.frame_blocks[0].forward_with_key_attention(
+                    tokens.reshape(batch_size * num_frames, num_tokens, embed_dim),
+                    frame_rope)
+                frame_tokens = frame_flat.reshape(batch_size, num_frames, num_tokens, embed_dim)
+                tokens = self._run_inter_frame_attention_block(
+                    frame_flat, batch_size, num_frames, num_tokens, embed_dim,
+                    block_idx, self.inter_frame_attention_types[block_idx])
+                patch_attention = key_attention[:, self.patch_token_start:].reshape(
+                    batch_size, num_frames, *patch_grid_size)
+            else:
+                tokens, frame_tokens = self._run_block_pair(
+                    tokens, batch_size, num_frames, num_tokens, embed_dim,
+                    block_idx, frame_rope)
             if block_idx in self.cached_layer_indices:
                 outputs.append(torch.cat([frame_tokens, tokens], dim=-1))
             else:
                 outputs.append(None)
 
+        if return_patch_attention:
+            return outputs, self.patch_token_start, patch_attention
         return outputs, self.patch_token_start
 
     def _run_block_pair(self, tokens, batch_size, num_frames, num_tokens,

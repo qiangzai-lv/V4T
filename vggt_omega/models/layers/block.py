@@ -202,6 +202,14 @@ class SelfAttentionBlock(nn.Module):
 
         return x_ffn
 
+    def forward_with_key_attention(self, x: Tensor, rope=None):
+        if self.training:
+            raise ValueError('Attention capture requires an evaluation-mode block')
+        residual, key_attention = self.attn(
+            self.norm1(x), rope=rope, return_key_attention=True)
+        x = x + self.ls1(residual)
+        return x + self.ls2(self.mlp(self.norm2(x))), key_attention
+
     def forward(self, x_or_x_list, rope_or_rope_list=None) -> List[Tensor]:
         if isinstance(x_or_x_list, Tensor):
             # for reference:

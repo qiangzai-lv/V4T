@@ -16,21 +16,28 @@ from igdet.detr3_models.position_embedding import PositionEmbeddingCoordsSine
 from igdet.device import autocast
 from igdet.feature_projection import VGGTFeatureProjector
 from igdet.geometry_attention import GeometryAwareDeformableDecoder
-from igdet.vggt_ground_truth import mean_point_distance, transform_points
+from igdet.reconstruction_queries import sample_reconstruction_centers
+from igdet.vggt_ground_truth import (
+    mean_point_distance, sample_farthest_points, transform_points)
 from igdet.vggt_lora import (
     configure_vggt_lora, enable_lora_parameters,
     log_vggt_lora_summary, vggt_feature_grad_context)
 from vggt_omega.models import VGGTOmega
+from vggt_omega.utils.pose_enc import encoding_to_camera
 
 
 def initialize_query_embeddings(num_queries: int, token_dim: int) -> torch.Tensor:
     """Initialize distinct content queries with Xavier variance and no RNG."""
-    if not 0 < num_queries < token_dim:
-        raise ValueError('Expected 0 < num_queries < token_dim')
+    if token_dim < 2 or not 0 < num_queries <= token_dim:
+        raise ValueError('Expected token_dim >= 2 and 0 < num_queries <= token_dim')
     # The non-constant DCT rows are orthogonal with zero mean and variance 1/2.
-    frequencies = torch.arange(1, num_queries + 1, dtype=torch.float64)[:, None]
+    num_modes = min(num_queries, token_dim - 1)
+    frequencies = torch.arange(1, num_modes + 1, dtype=torch.float64)[:, None]
     channels = torch.arange(token_dim, dtype=torch.float64) + 0.5
     values = torch.cos((math.pi / token_dim) * frequencies * channels)
+    if num_queries == token_dim:
+        # An opposite mode has the same variance and survives query LayerNorm.
+        values = torch.cat((values, -values[:1]), dim=0)
     return values.float().mul_(math.sqrt(4.0 / (num_queries + token_dim)))
 
 
@@ -41,7 +48,7 @@ class IGDet(Base3DDetector):
             bbox_head: ConfigType,
             decoder_cfg: ConfigType,
             vggt_omega_checkpoint: str,
-            gt_points_dir: str,
+            gt_points_dir: str | None,
             train_cfg: OptConfigType = None,
             test_cfg: OptConfigType = None,
             data_preprocessor: OptConfigType = None,
@@ -50,7 +57,12 @@ class IGDet(Base3DDetector):
             token_dim: int = 512,
             position_embedding: str = 'fourier',
             vggt_lora_cfg: OptConfigType = None,
-            deformable_num_points: int = 4):
+            deformable_num_points: int = 4,
+            query_init: str = 'learned'):
+        if query_init not in ('learned', 'fps', 'recon_fps', 'recon_attn_fps'):
+            raise ValueError(f'Unsupported query initialization: {query_init}')
+        if query_init.startswith('recon_') and (vggt_lora_cfg or {}).get('enabled', False):
+            raise ValueError('Reconstruction queries require frozen VGGT without LoRA')
         super().__init__(data_preprocessor=data_preprocessor, init_cfg=init_cfg)
         self.bbox_head = MODELS.build(dict(
             bbox_head, train_cfg=train_cfg, test_cfg=test_cfg))
@@ -58,9 +70,11 @@ class IGDet(Base3DDetector):
             initialize_query_embeddings(num_queries, token_dim))
         self.initial_center_head = nn.Linear(token_dim, 3)
         self.initial_log_size_head = nn.Linear(token_dim, 3)
+        self.query_init = query_init
+        if query_init != 'learned':
+            self.initial_center_head.requires_grad_(False)
 
-        # Keep the frozen Camera Head's parameter slots for old checkpoints.
-        # Projection uses only dataset calibration.
+        # The frozen Camera Head is used only for reconstruction queries.
         self.vggt_encoder = VGGTOmega()
         self.vggt_encoder.load_state_dict(torch.load(
             vggt_omega_checkpoint, map_location='cpu', weights_only=True))
@@ -91,8 +105,9 @@ class IGDet(Base3DDetector):
         self.query_projection = GenericMLP(
             input_dim=token_dim, hidden_dims=[token_dim], output_dim=token_dim,
             use_conv=True, output_use_activation=True, hidden_use_bias=True)
-        self.gt_points_dir = Path(gt_points_dir)
+        self.gt_points_dir = Path(gt_points_dir) if gt_points_dir is not None else None
         self._vggt_gt_scale_cache = {}
+        self._fps_anchor_cache = {}
 
     def _configure_vggt_trainability(self, training):
         self.vggt_encoder.requires_grad_(False)
@@ -106,24 +121,16 @@ class IGDet(Base3DDetector):
         self._configure_vggt_trainability(mode)
         return self
 
-    def extract_feat(self, batch_inputs_dict: dict):
+    def extract_feat(self, batch_inputs_dict: dict, *, return_patch_attention=False):
         images = batch_inputs_dict['imgs'].float().div(255.0)
         keep_graph = self.training and self.vggt_lora_enabled
         with vggt_feature_grad_context(keep_graph), autocast(images.device):
+            if return_patch_attention:
+                tokens, patch_start, attention = self.vggt_encoder.aggregator(
+                    images, return_patch_attention=True)
+                return tokens, patch_start, images, attention
             tokens, patch_start = self.vggt_encoder.aggregator(images)
         return tokens, patch_start, images
-
-    def _load_axis_aligned_gt_points(self, metadata):
-        lidar_path = Path(metadata['lidar_path'])
-        if not lidar_path.is_absolute():
-            lidar_path = self.gt_points_dir / lidar_path.name
-        axis_align_matrix = metadata['axis_align_matrix']
-        if isinstance(axis_align_matrix, torch.Tensor):
-            axis_align_matrix = axis_align_matrix.detach().cpu().numpy()
-        points = load_axis_aligned_points(
-            lidar_path, int(metadata.get('num_pts_feats', 6)),
-            axis_align_matrix)
-        return lidar_path, points
 
     @staticmethod
     def _matrix_item(value, batch_index):
@@ -138,39 +145,72 @@ class IGDet(Base3DDetector):
         return np.asarray(matrix)
 
     @torch.no_grad()
-    def _resolve_vggt_gt_scale(self, batch_inputs_dict, batch_data_samples,
-                               reference):
+    def _resolve_scene_geometry(self, batch_inputs_dict, batch_data_samples,
+                                reference):
+        """Resolve scale and map cached scene anchors into the first view."""
+        use_fps = self.query_init == 'fps'
         provided = batch_inputs_dict.get('vggt_gt_scale')
         if provided is not None:
-            scales = torch.as_tensor(
+            provided = torch.as_tensor(
                 provided, device=reference.device,
                 dtype=torch.float32).reshape(-1)
-            if scales.shape != (len(batch_data_samples),):
+            if provided.shape != (len(batch_data_samples),):
                 raise ValueError('vggt_gt_scale must have shape [B]')
-            if not torch.isfinite(scales).all() or (scales <= 0).any():
+            if not torch.isfinite(provided).all() or (provided <= 0).any():
                 raise ValueError('vggt_gt_scale must be finite and positive')
-            return scales
+            if not use_fps:
+                return provided, None
 
         scales = []
+        centers_first = []
         for batch_index, data_sample in enumerate(batch_data_samples):
             metadata = data_sample.metainfo
-            lidar_path, points_aligned = self._load_axis_aligned_gt_points(
-                metadata)
+            if 'lidar_path' not in metadata:
+                raise ValueError(f'{metadata.get("scene_id", batch_index)}: '
+                                 'expected vggt_gt_scale or lidar_path')
+            lidar_path = Path(metadata['lidar_path'])
+            if not lidar_path.is_absolute():
+                if self.gt_points_dir is None:
+                    raise ValueError('A relative lidar_path requires gt_points_dir')
+                lidar_path = self.gt_points_dir / lidar_path.name
+            num_point_features = int(metadata.get('num_pts_feats', 6))
             first_frame_pose = self._matrix_item(
                 batch_inputs_dict['pose_matrix'], batch_index).astype(np.float64)
             axis_align = self._matrix_item(
                 batch_inputs_dict['axis_align_matrix'], batch_index).astype(
                     np.float64)
             first_c2w_aligned = axis_align @ first_frame_pose
-            cache_key = (
-                str(lidar_path), first_c2w_aligned.astype(np.float32).tobytes())
-            if cache_key not in self._vggt_gt_scale_cache:
-                points_first = transform_points(
-                    points_aligned, np.linalg.inv(first_c2w_aligned))
-                self._vggt_gt_scale_cache[cache_key] = mean_point_distance(
+            scene_key = (lidar_path, num_point_features, axis_align.tobytes())
+            scale_key = (scene_key, first_c2w_aligned.tobytes())
+            need_scale = (provided is None and
+                          scale_key not in self._vggt_gt_scale_cache)
+            need_anchors = use_fps and scene_key not in self._fps_anchor_cache
+            if need_scale or need_anchors:
+                points_aligned = load_axis_aligned_points(
+                    lidar_path, num_point_features, axis_align)
+            if need_scale or use_fps:
+                aligned_to_first = np.linalg.inv(first_c2w_aligned)
+            if need_scale:
+                points_first = transform_points(points_aligned, aligned_to_first)
+                self._vggt_gt_scale_cache[scale_key] = mean_point_distance(
                     points_first)
-            scales.append(self._vggt_gt_scale_cache[cache_key])
-        return reference.new_tensor(scales, dtype=torch.float32)
+            if provided is None:
+                scales.append(self._vggt_gt_scale_cache[scale_key])
+
+            if need_anchors:
+                self._fps_anchor_cache[scene_key] = sample_farthest_points(
+                    points_aligned, self.query_embedding.shape[0])
+            if use_fps:
+                centers_first.append(transform_points(
+                    self._fps_anchor_cache[scene_key], aligned_to_first))
+
+        scale = (provided if provided is not None else
+                 reference.new_tensor(scales, dtype=torch.float32))
+        if not use_fps:
+            return scale, None
+        centers = reference.new_tensor(
+            np.stack(centers_first), dtype=torch.float32)
+        return scale, centers / scale[:, None, None]
 
     @torch.no_grad()
     def _build_projection_cameras(self, batch_inputs_dict, batch_data_samples):
@@ -220,7 +260,7 @@ class IGDet(Base3DDetector):
 
             # The head and scene scale use the same reference pose as projection.
             batch_inputs_dict['pose_matrix'] = cam2world[:, 0]
-            scale = self._resolve_vggt_gt_scale(
+            scale, fps_centers = self._resolve_scene_geometry(
                 batch_inputs_dict, batch_data_samples, images)
             batch_inputs_dict['vggt_gt_scale'] = scale
             relative_rotation = world_to_cam @ rotation[:, :1]
@@ -228,23 +268,63 @@ class IGDet(Base3DDetector):
             relative_translation = world_to_cam @ (centers[:, :1] - centers)
             relative_translation = relative_translation / scale.view(-1, 1, 1, 1)
             extrinsics = torch.cat((relative_rotation, relative_translation), dim=-1)
-        return extrinsics, intrinsics, view_shapes
+        return extrinsics, intrinsics, view_shapes, fps_centers
 
-    def _initial_queries(self, batch_size):
+    def _initial_queries(self, batch_size, fps_centers=None):
         query = self.query_embedding
         normalized = F.layer_norm(query, (query.shape[-1],))
-        centers = self.initial_center_head(normalized).float()
+        centers = fps_centers
+        if centers is None:
+            centers = self.initial_center_head(normalized).float()
+            centers = centers.unsqueeze(0).expand(batch_size, -1, -1)
         log_sizes = self.initial_log_size_head(normalized).float()
         sizes = log_sizes.clamp(*self.bbox_head.size_logit_range).exp()
-        return tuple(value.unsqueeze(0).expand(batch_size, -1, -1)
-                     for value in (query, centers, sizes))
+        return (query.unsqueeze(0).expand(batch_size, -1, -1), centers,
+                sizes.unsqueeze(0).expand(batch_size, -1, -1))
+
+    @torch.no_grad()
+    def _resolve_reconstructed_queries(self, inputs, samples):
+        attention = None
+        if self.query_init == 'recon_attn_fps':
+            tokens, patch_start, images, attention = self.extract_feat(
+                inputs, return_patch_attention=True)
+        else:
+            tokens, patch_start, images = self.extract_feat(inputs)
+
+        anchors = []
+        with torch.autocast(device_type=images.device.type, enabled=False):
+            pose = self.vggt_encoder.camera_head(tokens, patch_token_start=patch_start)
+            predicted_w2c, predicted_intrinsics = encoding_to_camera(
+                pose, images.shape[-2:])
+            depth, confidence = self.vggt_encoder.dense_head(
+                tokens, images=images, patch_token_start=patch_start)
+            for i, sample in enumerate(samples):
+                try:
+                    anchors.append(sample_reconstruction_centers(
+                        depth[i, ..., 0], confidence[i], predicted_w2c[i],
+                        predicted_intrinsics[i], inputs['view_cam2world'][i],
+                        inputs['view_img_shapes'][i], self.query_embedding.shape[0],
+                        patch_attention=attention[i] if attention is not None else None,
+                        scene_scale=inputs['vggt_gt_scale'][i]))
+                except ValueError as error:
+                    scene = sample.metainfo.get('scene_id', i)
+                    raise ValueError(f'{scene}: {error}') from error
+
+        centers = images.new_tensor(np.stack(anchors), dtype=torch.float32)
+        centers = centers / inputs['vggt_gt_scale'][:, None, None]
+        return tokens, patch_start, images, centers
 
     def _decode_scene(self, batch_inputs_dict, batch_data_samples):
-        extrinsics, intrinsics, view_shapes = self._build_projection_cameras(
-            batch_inputs_dict, batch_data_samples)
-        tokens, patch_start, images = self.extract_feat(batch_inputs_dict)
+        (extrinsics, intrinsics, view_shapes,
+         fps_centers) = self._build_projection_cameras(
+             batch_inputs_dict, batch_data_samples)
+        if self.query_init.startswith('recon_'):
+            tokens, patch_start, images, fps_centers = self._resolve_reconstructed_queries(
+                batch_inputs_dict, batch_data_samples)
+        else:
+            tokens, patch_start, images = self.extract_feat(batch_inputs_dict)
         feature_maps = self.feature_projector(tokens, images, patch_start)
-        query, centers, sizes = self._initial_queries(images.shape[0])
+        query, centers, sizes = self._initial_queries(images.shape[0], fps_centers)
         features, refined_centers = self.decoder(
             query.to(feature_maps[0].dtype), feature_maps, centers,
             extrinsics, intrinsics, images.shape[-2:], self.pos_embedding,
