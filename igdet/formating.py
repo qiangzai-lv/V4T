@@ -92,7 +92,7 @@ class PackNeRFDetInputs(BaseTransform):
                             'resize_img_shape', 'lidar2cam', 'ori_lidar2img',
                             'num_ref_frames', 'num_views', 'ego2global',
                             'axis_align_matrix', 'view_indices', 'scene_id',
-                            'view_ori_shapes',
+                            'view_ori_shapes', 'train_class_counts',
                             'view_img_shapes', 'view_scale_factors')
     ) -> None:
         self.keys = keys

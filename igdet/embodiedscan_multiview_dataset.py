@@ -55,9 +55,22 @@ class MultiViewEmbodiedScanAABBDataset(BaseDataset):
         return data_list
 
     def filter_data(self):
-        if self.test_mode or not self.filter_empty_gt:
+        if self.test_mode:
             return self.data_list
-        return [info for info in self.data_list if len(info['ann_info']['gt_labels_3d'])]
+        if self.filter_empty_gt:
+            self.data_list = [info for info in self.data_list
+                              if len(info['ann_info']['gt_labels_3d'])]
+        # BaseDataset applies indices after filtering. Count the same subset
+        # before serialization, using the labels already mapped to model IDs.
+        selected = self.data_list
+        if self._indices is not None:
+            selected = self._get_unserialized_subset(self._indices)
+        if selected:
+            labels = np.concatenate([info['ann_info']['gt_labels_3d'] for info in selected])
+            counts = tuple(np.bincount(labels, minlength=len(self._metainfo['classes'])).tolist())
+            for info in selected:
+                info['train_class_counts'] = counts
+        return self.data_list
 
     def _parse_scene(self, raw, entry):
         scene_id = raw['sample_idx']

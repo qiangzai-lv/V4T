@@ -1,7 +1,7 @@
 _base_ = ['./igdet_scannet.py']
 
 data_root = 'data/embodiedscan'
-ann_dir = 'full_prepared_aabb'
+ann_dir = 'full_prepared_aabb_scannet_3rscan'
 dataset_type = 'MultiViewEmbodiedScanAABBDataset'
 
 model = dict(
@@ -52,3 +52,5 @@ test_dataloader = val_dataloader
 val_evaluator = dict(type='EmbodiedScanAABBMetric', iou_thr=[0.25, 0.5])
 test_evaluator = val_evaluator
 default_hooks = dict(checkpoint=dict(save_best=['embodiedscan_aabb/mAP_0.25']))
+visualizer = dict(type='Visualizer', vis_backends=[
+    dict(type='LocalVisBackend'), dict(type='TensorboardVisBackend')])

@@ -84,6 +84,7 @@ class IGDetHead(BaseModule):
                  loss_layer_ids=None,
                  gt_repeat_num=5,
                  size_logit_range=(-10.0, 10.0),
+                 class_aware_repeat=None,
                  ):
         super(IGDetHead, self).__init__(init_cfg)
         self.n_classes = n_classes
@@ -119,7 +120,8 @@ class IGDetHead(BaseModule):
             raise ValueError('matcher must be repeated_hungarian')
         self.matcher = RepeatedHungarianMatcher(
             cost_weights=matcher_cost_weights,
-            gt_repeat_num=gt_repeat_num)
+            gt_repeat_num=gt_repeat_num,
+            class_aware_repeat=class_aware_repeat)
         self.loss_weights = loss_weights
         if len(size_logit_range) != 2 or size_logit_range[0] >= size_logit_range[1]:
             raise ValueError('size_logit_range must be an increasing pair')
@@ -297,7 +299,8 @@ class IGDetHead(BaseModule):
                     cls_preds[layer_id][batch_id].t(),
                     gt_bboxes.gravity_center,
                     gt_sizes,
-                    batch_gt_instances_3d[batch_id].labels_3d))
+                    batch_gt_instances_3d[batch_id].labels_3d,
+                    class_counts=batch_input_metas[batch_id].get('train_class_counts')))
             local_num_pos = sum(match[0].numel() for match in matches)
             avg_factor = reduce_mean(center_preds[layer_id][0].new_tensor(
                 [local_num_pos], dtype=torch.float32)).clamp_min(1.0).item()
@@ -339,7 +342,7 @@ class IGDetHead(BaseModule):
                              size_log_pred, cls_pred, input_meta,
                              gt_bboxes, gt_labels, input_points,
                              match_indices=None, avg_factor=None):
-        del input_meta, input_points
+        del input_points
         centers = center_pred.t()
         sizes = size_pred.t()
         size_logs = size_log_pred.t()
@@ -349,7 +352,8 @@ class IGDetHead(BaseModule):
         if match_indices is None:
             pred_indices, gt_indices = self.matcher._get_targets(
                 centers, sizes, size_logs, cls_scores,
-                gt_centers, gt_sizes, gt_labels)
+                gt_centers, gt_sizes, gt_labels,
+                class_counts=(input_meta or {}).get('train_class_counts'))
         else:
             pred_indices, gt_indices = match_indices
         if avg_factor is None:

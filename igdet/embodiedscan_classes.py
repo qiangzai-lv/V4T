@@ -43,3 +43,16 @@ EMBODIEDSCAN_CLASSES = (
     'utensil', 'vacuum cleaner', 'vanity', 'vase', 'vent', 'ventilation',
     'wardrobe', 'washbasin', 'washing machine', 'water cooler', 'water heater',
     'window', 'window frame', 'windowsill', 'wine', 'wire', 'wood', 'wrap')
+
+# Official head_labels index the 284 detection names, not the raw PKL IDs.
+_HEAD_IDS = (
+    48, 177, 82, 179, 37, 243, 28, 277, 32, 84, 215, 145, 182, 170, 22, 72, 30,
+    141, 65, 257, 221, 225, 52, 75, 231, 158, 236, 156, 47, 74, 6, 18, 71, 242,
+    217, 251, 66, 263, 5, 45, 14, 73, 278, 198, 24, 23, 196, 252, 19, 135, 26,
+    229, 183, 200, 107, 272, 246, 269, 125, 59, 279, 15, 163, 258, 57, 195, 51,
+    88, 97, 58, 102, 36, 137, 31, 80, 160, 155, 61, 238, 96, 190, 25, 219, 152,
+    142, 201, 274, 249, 178, 192)
+SELECTED97_CLASSES = tuple(EMBODIEDSCAN_CLASSES[i] for i in _HEAD_IDS) + (
+    'oven', 'drawer', 'coffee maker', 'fireplace', 'kettle', 'pipe', 'range hood')
+SELECTED97_MERGES = {
+    'jacket': 'clothes', 'purse': 'bag', 'soap dispenser': 'dispenser'}

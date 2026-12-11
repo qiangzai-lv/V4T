@@ -1,3 +1,4 @@
+import numpy as np
 import torch
 from scipy.optimize import linear_sum_assignment
 from torch import nn
@@ -53,13 +54,14 @@ def _build_cost_matrix(all_centers, all_sizes, all_cls, all_objness,
 
 
 class RepeatedHungarianMatcher(nn.Module):
-    """Hungarian matcher with repeated GTs and explicit log-size cost."""
+    """Fixed GT repeats or one primary match with class-aware extra matches."""
 
     def __init__(self,
                  cost_weights=None,
                  gt_repeat_num=5,
                  focal_alpha=0.25,
-                 focal_gamma=2.0):
+                 focal_gamma=2.0,
+                 class_aware_repeat=None):
         super().__init__()
         if cost_weights is None:
             cost_weights = dict(cls=2.0, center=1.0, size=1.0, giou=2.0)
@@ -72,6 +74,48 @@ class RepeatedHungarianMatcher(nn.Module):
         self.gt_repeat_num = int(gt_repeat_num)
         self.focal_alpha = float(focal_alpha)
         self.focal_gamma = float(focal_gamma)
+        self.max_repeat = 1
+        if class_aware_repeat is not None:
+            if gt_repeat_num != 1:
+                raise ValueError('Class-aware matching requires gt_repeat_num=1')
+            self.max_repeat = class_aware_repeat['max_repeat']
+            self.min_iou = float(class_aware_repeat['min_iou'])
+            if type(self.max_repeat) is not int or not 1 <= self.max_repeat <= 4:
+                raise ValueError('max_repeat must be an integer from 1 to 4')
+            if not 0 < self.min_iou <= 1:
+                raise ValueError('min_iou must be in (0, 1]')
+
+    def _extra_gt_indices(self, class_counts, gt_labels, num_classes):
+        """Allocate at most ceil(median / frequency) slots including the primary."""
+        counts = np.asarray(class_counts)
+        if (counts.shape != (num_classes,) or counts.dtype.kind not in 'iu'
+                or (counts < 0).any()):
+            raise ValueError('Expected train_class_counts for every model class')
+        labels = gt_labels.cpu().numpy()
+        if (labels < 0).any() or (labels >= num_classes).any() or (counts[labels] == 0).any():
+            raise ValueError('GT labels must have positive training counts')
+        median = np.median(counts[counts > 0])
+        repeats = np.ceil(median / counts[labels]).astype(np.intp)
+        return np.repeat(np.arange(len(labels)), np.minimum(repeats, self.max_repeat) - 1)
+
+    @staticmethod
+    def _match_extras(cost, eligible, primary_queries, extra_gt):
+        """Maximize eligible matches first, then minimize their original cost."""
+        free = np.ones(cost.shape[0], dtype=bool)
+        free[primary_queries] = False
+        queries = np.flatnonzero(free)
+        valid = eligible[np.ix_(queries, extra_gt)]
+        if not valid.any():
+            return queries[:0], extra_gt[:0]
+
+        costs = cost[np.ix_(queries, extra_gt)].astype(np.float64)
+        # A forbidden pair must cost more than every valid pair combined.
+        # Discard these placeholders when no complete assignment is feasible.
+        costs -= costs.min()
+        costs[~valid] = (costs.max() + 1) * (min(costs.shape) + 1)
+        rows, cols = linear_sum_assignment(costs)
+        keep = valid[rows, cols]
+        return queries[rows[keep]], extra_gt[cols[keep]]
 
     def _focal_cost(self, logits, gt_labels):
         probability = logits.sigmoid()
@@ -91,7 +135,8 @@ class RepeatedHungarianMatcher(nn.Module):
 
     @torch.no_grad()
     def _get_targets(self, pred_centers, pred_sizes, pred_size_logs,
-                     pred_logits, gt_centers, gt_sizes, gt_labels):
+                     pred_logits, gt_centers, gt_sizes, gt_labels,
+                     class_counts=None):
         num_queries = pred_centers.shape[0]
         num_gt = gt_centers.shape[0]
         empty = torch.empty(0, dtype=torch.long, device=pred_centers.device)
@@ -142,8 +187,16 @@ class RepeatedHungarianMatcher(nn.Module):
             - self.cost_weights['giou'] * giou)
         _ensure_finite('Hungarian cost matrix', total_cost)
 
-        pred_indices, repeated_indices = linear_sum_assignment(
-            total_cost.cpu().numpy())
+        cost = total_cost.cpu().numpy()
+        pred_indices, repeated_indices = linear_sum_assignment(cost)
+        if self.max_repeat > 1 and num_queries > num_gt:
+            extra_gt = self._extra_gt_indices(class_counts, gt_labels, pred_logits.shape[1])
+            if len(extra_gt):
+                iou = axis_aligned_bbox_overlaps_3d(pred_boxes, gt_boxes, mode='iou')
+                extra_queries, matched_gt = self._match_extras(
+                    cost, (iou >= self.min_iou).cpu().numpy(), pred_indices, extra_gt)
+                pred_indices = np.concatenate((pred_indices, extra_queries))
+                repeated_indices = np.concatenate((repeated_indices, matched_gt))
         pred_indices = torch.from_numpy(pred_indices).long().to(
             output_device)
         repeated_indices = torch.from_numpy(repeated_indices).long().to(

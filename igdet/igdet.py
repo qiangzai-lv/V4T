@@ -28,16 +28,16 @@ from vggt_omega.utils.pose_enc import encoding_to_camera
 
 def initialize_query_embeddings(num_queries: int, token_dim: int) -> torch.Tensor:
     """Initialize distinct content queries with Xavier variance and no RNG."""
-    if token_dim < 2 or not 0 < num_queries <= token_dim:
-        raise ValueError('Expected token_dim >= 2 and 0 < num_queries <= token_dim')
+    if token_dim < 2 or not 0 < num_queries <= 2 * (token_dim - 1):
+        raise ValueError('Expected token_dim >= 2 and 0 < num_queries <= 2 * (token_dim - 1)')
     # The non-constant DCT rows are orthogonal with zero mean and variance 1/2.
     num_modes = min(num_queries, token_dim - 1)
     frequencies = torch.arange(1, num_modes + 1, dtype=torch.float64)[:, None]
     channels = torch.arange(token_dim, dtype=torch.float64) + 0.5
     values = torch.cos((math.pi / token_dim) * frequencies * channels)
-    if num_queries == token_dim:
-        # An opposite mode has the same variance and survives query LayerNorm.
-        values = torch.cat((values, -values[:1]), dim=0)
+    if num_queries > num_modes:
+        # Opposite modes retain the same variance and stay distinct after LayerNorm.
+        values = torch.cat((values, -values[:num_queries - num_modes]), dim=0)
     return values.float().mul_(math.sqrt(4.0 / (num_queries + token_dim)))
 
 
