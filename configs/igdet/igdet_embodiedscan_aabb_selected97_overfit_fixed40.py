@@ -14,7 +14,9 @@ overfit_dataset = dict(
     ann_file=f'{subset_dir}/embodiedscan_infos_overfit.pkl',
     scale_file=f'{subset_dir}/embodiedscan_scales_overfit.json',
     pipeline=train_pipeline)
-train_dataloader = dict(dataset=overfit_dataset)
+# Use each fixed-view scene once per epoch, without the full-training wrapper.
+train_dataloader = dict(dataset=dict(
+    _base_.train_dataloader.dataset.dataset, _delete_=True, **overfit_dataset))
 val_dataloader = dict(dataset=overfit_dataset)
 test_dataloader = val_dataloader
 

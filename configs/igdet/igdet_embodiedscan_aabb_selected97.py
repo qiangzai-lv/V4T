@@ -33,11 +33,13 @@ predict_pipeline = [
 test_pipeline = [dict(type='LoadAnnotations3D')] + predict_pipeline
 
 train_dataloader = dict(dataset=dict(
-    _delete_=True, type=dataset_type, data_root=data_root,
-    metainfo=dict(classes=class_names),
-    ann_file=f'{ann_dir}/embodiedscan_infos_train.pkl',
-    scale_file=f'{ann_dir}/embodiedscan_scales_train.json',
-    pipeline=train_pipeline, test_mode=False, filter_empty_gt=True))
+    _delete_=True, type='RepeatDataset', times=6,
+    dataset=dict(
+        type=dataset_type, data_root=data_root,
+        metainfo=dict(classes=class_names),
+        ann_file=f'{ann_dir}/embodiedscan_infos_train.pkl',
+        scale_file=f'{ann_dir}/embodiedscan_scales_train.json',
+        pipeline=train_pipeline, test_mode=False, filter_empty_gt=True)))
 val_dataloader = dict(dataset=dict(
     _delete_=True, type=dataset_type, data_root=data_root,
     metainfo=dict(classes=class_names),
