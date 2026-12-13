@@ -58,7 +58,8 @@ class IGDet(Base3DDetector):
             position_embedding: str = 'fourier',
             vggt_lora_cfg: OptConfigType = None,
             deformable_num_points: int = 4,
-            query_init: str = 'learned'):
+            query_init: str = 'learned',
+            fast_recon_sampling: bool = False):
         if query_init not in ('learned', 'fps', 'recon_fps', 'recon_attn_fps'):
             raise ValueError(f'Unsupported query initialization: {query_init}')
         if query_init.startswith('recon_') and (vggt_lora_cfg or {}).get('enabled', False):
@@ -71,6 +72,7 @@ class IGDet(Base3DDetector):
         self.initial_center_head = nn.Linear(token_dim, 3)
         self.initial_log_size_head = nn.Linear(token_dim, 3)
         self.query_init = query_init
+        self.fast_recon_sampling = fast_recon_sampling
         if query_init != 'learned':
             self.initial_center_head.requires_grad_(False)
 
@@ -305,7 +307,8 @@ class IGDet(Base3DDetector):
                         predicted_intrinsics[i], inputs['view_cam2world'][i],
                         inputs['view_img_shapes'][i], self.query_embedding.shape[0],
                         patch_attention=attention[i] if attention is not None else None,
-                        scene_scale=inputs['vggt_gt_scale'][i]))
+                        scene_scale=inputs['vggt_gt_scale'][i],
+                        fast_sampling=self.fast_recon_sampling))
                 except ValueError as error:
                     scene = sample.metainfo.get('scene_id', i)
                     raise ValueError(f'{scene}: {error}') from error

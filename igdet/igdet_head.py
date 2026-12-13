@@ -85,6 +85,7 @@ class IGDetHead(BaseModule):
                  gt_repeat_num=5,
                  size_logit_range=(-10.0, 10.0),
                  class_aware_repeat=None,
+                 batch_pos_reduction=False,
                  ):
         super(IGDetHead, self).__init__(init_cfg)
         self.n_classes = n_classes
@@ -122,6 +123,7 @@ class IGDetHead(BaseModule):
             cost_weights=matcher_cost_weights,
             gt_repeat_num=gt_repeat_num,
             class_aware_repeat=class_aware_repeat)
+        self.batch_pos_reduction = batch_pos_reduction
         self.loss_weights = loss_weights
         if len(size_logit_range) != 2 or size_logit_range[0] >= size_logit_range[1]:
             raise ValueError('size_logit_range must be an increasing pair')
@@ -282,8 +284,18 @@ class IGDetHead(BaseModule):
         if layer_ids[-1] >= len(center_preds):
             raise ValueError('Supervised layer id exceeds predictions')
 
+        # Fixed repeats always match min(Q, repeat * num_gt) per scene.
+        # Reduce all layer counts together, including layers with different Q.
+        avg_factors = None
+        if self.batch_pos_reduction and self.matcher.max_repeat == 1:
+            slots = [gt.bboxes_3d.tensor.shape[0] * self.matcher.gt_repeat_num
+                     for gt in batch_gt_instances_3d]
+            counts = [sum(min(pred.shape[-1], n) for pred, n in
+                          zip(center_preds[layer], slots)) for layer in layer_ids]
+            avg_factors = reduce_mean(center_preds[layer_ids[0]][0].new_tensor(
+                counts, dtype=torch.float32)).clamp_min(1.0).cpu().tolist()
         losses_by_layer = []
-        for layer_id in layer_ids:
+        for index, layer_id in enumerate(layer_ids):
             center_losses = []
             size_losses = []
             cls_losses = []
@@ -301,9 +313,12 @@ class IGDetHead(BaseModule):
                     gt_sizes,
                     batch_gt_instances_3d[batch_id].labels_3d,
                     class_counts=batch_input_metas[batch_id].get('train_class_counts')))
-            local_num_pos = sum(match[0].numel() for match in matches)
-            avg_factor = reduce_mean(center_preds[layer_id][0].new_tensor(
-                [local_num_pos], dtype=torch.float32)).clamp_min(1.0).item()
+            if avg_factors is None:
+                local_num_pos = sum(match[0].numel() for match in matches)
+                avg_factor = reduce_mean(center_preds[layer_id][0].new_tensor(
+                    [local_num_pos], dtype=torch.float32)).clamp_min(1.0).item()
+            else:
+                avg_factor = avg_factors[index]
 
             for batch_id in range(len(batch_input_metas)):
                 center_loss, size_loss, cls_loss, giou_loss = \
