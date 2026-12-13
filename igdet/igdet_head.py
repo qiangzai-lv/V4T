@@ -19,6 +19,7 @@ from mmdet3d.utils.typing_utils import (ConfigType, InstanceList,
                                         OptConfigType, OptInstanceList)
 from igdet.camera_alignment import denormalize_vggt_boxes
 from igdet.matcher import RepeatedHungarianMatcher
+from igdet.text_contrastive_head import TextContrastiveHead, load_text_embeddings
 
 
 def decode_size_residuals(size_residuals, initial_query_sizes,
@@ -86,6 +87,7 @@ class IGDetHead(BaseModule):
                  size_logit_range=(-10.0, 10.0),
                  class_aware_repeat=None,
                  batch_pos_reduction=False,
+                 text_classifier: OptConfigType = None,
                  ):
         super(IGDetHead, self).__init__(init_cfg)
         self.n_classes = n_classes
@@ -116,7 +118,7 @@ class IGDetHead(BaseModule):
                 dropout=mlp_dropout,
                 input_dim=n_channels,
             )
-        self._init_layers(n_channels, n_reg_outs, n_classes, n_levels)
+        self._init_layers(n_channels, n_reg_outs, n_classes, n_levels, text_classifier)
         if matcher != 'repeated_hungarian':
             raise ValueError('matcher must be repeated_hungarian')
         self.matcher = RepeatedHungarianMatcher(
@@ -138,7 +140,7 @@ class IGDetHead(BaseModule):
             raise ValueError(
                 f'loss_layer_ids must be within [0, {n_levels - 1}]')
 
-    def _init_layers(self, n_channels, n_reg_outs, n_classes, n_levels):
+    def _init_layers(self, n_channels, n_reg_outs, n_classes, n_levels, text_classifier):
         center_head = self.mlp_func(output_dim=3)
         size_mlp_func = partial(
             GenericMLP,
@@ -149,7 +151,19 @@ class IGDetHead(BaseModule):
             dropout=None,
             input_dim=n_channels)
         size_head = size_mlp_func(output_dim=3)
-        semcls_head = self.mlp_func(output_dim=n_classes)
+        embeddings = None
+        if text_classifier is None:
+            semcls_head = self.mlp_func(output_dim=n_classes)
+            nn.init.constant_(semcls_head.layers[-1].bias, math.log(0.01 / 0.99))
+        else:
+            cfg = dict(text_classifier)
+            names = cfg.pop('class_names')
+            if len(names) != n_classes:
+                raise ValueError('Text class count must match n_classes')
+            embeddings = load_text_embeddings(
+                cfg.pop('embedding_path'), names, cfg['text_dim'])
+            semcls_head = TextContrastiveHead(n_channels, **cfg)
+        self.register_buffer('text_embeddings', embeddings)
         self.center_heads = nn.ModuleList([
             copy.deepcopy(center_head) for _ in range(n_levels)
         ])
@@ -165,9 +179,6 @@ class IGDetHead(BaseModule):
         for size_head in self.size_heads:
             nn.init.constant_(size_head.layers[-1].weight, 0.)
             nn.init.constant_(size_head.layers[-1].bias, 0.)
-        prior_bias = -math.log((1.0 - 0.01) / 0.01)
-        for semcls_head in self.semcls_heads:
-            nn.init.constant_(semcls_head.layers[-1].bias, prior_bias)
 
     def forward(self, x, batch_inputs_dict, refined_query_xyz=None,
                 initial_query_sizes=None, layer_ids=None):
@@ -190,7 +201,11 @@ class IGDetHead(BaseModule):
                 x, refined_query_xyz, layer_ids):
             center_preds.append(center.permute(0, 2, 1))
             size_residual_preds.append(self.size_heads[layer_id](feature))
-            cls_preds.append(self.semcls_heads[layer_id](feature))
+            classifier = self.semcls_heads[layer_id]
+            if self.text_embeddings is None:
+                cls_preds.append(classifier(feature))
+            else:
+                cls_preds.append(classifier(feature, self.text_embeddings))
         with torch.autocast(device_type=size_residual_preds[0].device.type,
                             enabled=False):
             size_reference_logs, size_log_preds, size_preds = (
