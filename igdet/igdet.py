@@ -101,7 +101,8 @@ class IGDet(Base3DDetector):
             feedforward_channels=decoder_cfg['dec_ffn_dim'],
             num_feature_levels=len(dense_head.intermediate_layer_idx),
             num_points=deformable_num_points,
-            dropout=decoder_cfg['dec_dropout'])
+            dropout=decoder_cfg['dec_dropout'],
+            cross_attn_type=decoder_cfg.get('cross_attn_type', 'projected_deformable'))
         self.pos_embedding = PositionEmbeddingCoordsSine(
             d_pos=token_dim, pos_type=position_embedding, normalize=False)
         self.query_projection = GenericMLP(

@@ -108,15 +108,41 @@ class ProjectedDeformableCrossAttention(nn.Module):
         return (view_weights[..., None] * attended).sum(dim=1)
 
 
+def mean_fused_memory(feature_maps, image_shape, view_img_shapes):
+    """Average aligned VGGT levels once, then flatten in view, row, column order."""
+    shape = feature_maps[0].shape
+    if any(level.shape != shape for level in feature_maps):
+        raise ValueError('Mean fusion requires aligned feature maps of equal shape')
+    fused = sum(feature_maps[1:], feature_maps[0]) / len(feature_maps)
+    batch, views, channels, rows, cols = shape
+    memory = fused.permute(0, 1, 3, 4, 2).reshape(batch, -1, channels)
+    if view_img_shapes is None:
+        return memory, None
+
+    # Mask only fully padded patches. Partial boundary patches contain valid pixels.
+    height, width = image_shape
+    y = torch.arange(rows, device=memory.device) * height
+    x = torch.arange(cols, device=memory.device) * width
+    pad_y = y >= view_img_shapes[..., 0, None] * rows
+    pad_x = x >= view_img_shapes[..., 1, None] * cols
+    padding_mask = pad_y.unsqueeze(-1) | pad_x.unsqueeze(-2)
+    return memory, padding_mask.flatten(1)
+
+
 class GeometryAwareDecoderLayer(nn.Module):
 
     def __init__(self, embed_dims, num_heads, feedforward_channels,
-                 num_feature_levels, num_points, dropout=0.0):
+                 num_feature_levels, num_points, dropout=0.0, global_attn=False):
         super().__init__()
         self.self_attn = nn.MultiheadAttention(
             embed_dims, num_heads, dropout=dropout, batch_first=True)
-        self.cross_attn = ProjectedDeformableCrossAttention(
-            embed_dims, num_heads, num_feature_levels, num_points, dropout)
+        self.global_attn = global_attn
+        if global_attn:
+            self.cross_attn = nn.MultiheadAttention(
+                embed_dims, num_heads, dropout=dropout, batch_first=True)
+        else:
+            self.cross_attn = ProjectedDeformableCrossAttention(
+                embed_dims, num_heads, num_feature_levels, num_points, dropout)
         self.linear1 = nn.Linear(embed_dims, feedforward_channels)
         self.linear2 = nn.Linear(feedforward_channels, embed_dims)
         self.norm1 = nn.LayerNorm(embed_dims)
@@ -124,8 +150,8 @@ class GeometryAwareDecoderLayer(nn.Module):
         self.norm3 = nn.LayerNorm(embed_dims)
         self.dropout = nn.Dropout(dropout)
 
-    def forward(self, query, query_pos, feature_maps, reference_points,
-                view_mask):
+    def forward(self, query, query_pos, feature_maps, reference_points=None,
+                view_mask=None, *, padding_mask=None):
         query_norm = self.norm1(query)
         self_attended = self.self_attn(
             query_norm + query_pos,
@@ -134,9 +160,14 @@ class GeometryAwareDecoderLayer(nn.Module):
             need_weights=False)[0]
         query = query + self.dropout(self_attended)
 
-        cross_attended = self.cross_attn(
-            self.norm2(query), query_pos, feature_maps, reference_points,
-            view_mask)
+        if self.global_attn:
+            cross_attended = self.cross_attn(
+                self.norm2(query) + query_pos, feature_maps, feature_maps,
+                key_padding_mask=padding_mask, need_weights=False)[0]
+        else:
+            cross_attended = self.cross_attn(
+                self.norm2(query), query_pos, feature_maps, reference_points,
+                view_mask)
         query = query + self.dropout(cross_attended)
 
         ffn = self.linear2(self.dropout(F.gelu(self.linear1(self.norm3(query)))))
@@ -147,12 +178,15 @@ class GeometryAwareDeformableDecoder(nn.Module):
 
     def __init__(self, embed_dims, num_layers, num_heads,
                  feedforward_channels, num_feature_levels, num_points=4,
-                 dropout=0.0):
+                 dropout=0.0, cross_attn_type='projected_deformable'):
         super().__init__()
+        if cross_attn_type not in ('projected_deformable', 'global'):
+            raise ValueError(f'Unsupported cross_attn_type: {cross_attn_type}')
+        self.global_attn = cross_attn_type == 'global'
         self.layers = nn.ModuleList([
             GeometryAwareDecoderLayer(
                 embed_dims, num_heads, feedforward_channels,
-                num_feature_levels, num_points, dropout)
+                num_feature_levels, num_points, dropout, self.global_attn)
             for _ in range(num_layers)
         ])
         self.norm = nn.LayerNorm(embed_dims)
@@ -165,15 +199,22 @@ class GeometryAwareDeformableDecoder(nn.Module):
             raise ValueError(
                 'Each decoder layer requires one center regression branch')
 
+        if self.global_attn:
+            memory, padding_mask = mean_fused_memory(
+                feature_maps, image_shape, view_img_shapes)
+
         intermediate = []
         intermediate_references = []
         for layer_id, layer in enumerate(self.layers):
             query_pos = query_projection(
                 position_embedding(query_xyz, input_range=None)).transpose(1, 2)
-            image_references, view_mask = project_queries_to_views(
-                query_xyz, extrinsics, intrinsics, image_shape, view_img_shapes)
-            query = layer(
-                query, query_pos, feature_maps, image_references, view_mask)
+            if self.global_attn:
+                query = layer(query, query_pos, memory, padding_mask=padding_mask)
+            else:
+                image_references, view_mask = project_queries_to_views(
+                    query_xyz, extrinsics, intrinsics, image_shape, view_img_shapes)
+                query = layer(
+                    query, query_pos, feature_maps, image_references, view_mask)
             output = self.norm(query)
 
             center_delta = center_branches[layer_id](
