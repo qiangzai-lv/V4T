@@ -35,7 +35,7 @@ def mean_point_distance(points):
 
 
 def sample_farthest_points(points, num_samples, attention=None,
-                           distance_weight=0.8):
+                           distance_weight=0.8, *, fast_sampling=False):
     """Sample XYZ deterministically, optionally favoring salient points."""
     points = np.asarray(points, dtype=np.float32)
     if points.ndim != 2 or points.shape[1] != 3:
@@ -69,10 +69,21 @@ def sample_farthest_points(points, num_samples, attention=None,
         current = attention.argmax()
     distances = np.full(len(points), np.inf, dtype=np.float32)
     indices = np.empty(min(num_samples, len(points)), dtype=np.intp)
+    if fast_sampling:
+        # Contiguous coordinate arrays let NumPy vectorize across candidates.
+        xyz = np.ascontiguousarray(points.T)
+        delta = np.empty_like(xyz)
     for i in range(len(indices)):
         indices[i] = current
-        delta = points - points[current]
-        np.minimum(distances, np.einsum('ij,ij->i', delta, delta), out=distances)
+        if fast_sampling:
+            np.subtract(xyz, xyz[:, current:current + 1], out=delta)
+            np.square(delta, out=delta)
+            # Keep the original float32 x, y, z accumulation order.
+            squared = delta[0] + delta[1] + delta[2]
+        else:
+            delta = points - points[current]
+            squared = np.einsum('ij,ij->i', delta, delta)
+        np.minimum(distances, squared, out=distances)
         distances[current] = -1.
         if attention is None:
             current = distances.argmax()

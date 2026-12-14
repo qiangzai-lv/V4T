@@ -48,7 +48,8 @@ def _valid_depth_samples(samples):
 
 
 def fuse_reconstruction_candidates(sampled, confidence_quantile=0.2,
-                                   voxel_size=0.05, max_candidates=32768):
+                                   voxel_size=0.05, max_candidates=32768,
+                                   *, fast_sampling=False):
     """Filter and voxelize XYZ, metric depth, confidence and optional attention."""
     by_view = []
     for view in sampled:
@@ -62,11 +63,28 @@ def fuse_reconstruction_candidates(sampled, confidence_quantile=0.2,
     candidates = np.concatenate(by_view)
     points = candidates[:, :3]
     voxels = np.floor(points.astype(np.float64) / voxel_size)
-    _, voxel_ids = np.unique(voxels, axis=0, return_inverse=True)
+    # Pack three signed 21-bit coordinates in lexicographic order. Fall back
+    # before casting if any coordinate would overflow its field.
+    if fast_sampling and voxels.min() >= -(1 << 20) and voxels.max() < (1 << 20):
+        x, y, z = (voxels.astype(np.int64) + (1 << 20)).T
+        keys = (x << 42) | (y << 21) | z
+        _, voxel_ids = np.unique(keys, return_inverse=True)
+    else:
+        _, voxel_ids = np.unique(voxels, axis=0, return_inverse=True)
     voxel_ids = voxel_ids.reshape(-1)
-    by_confidence = np.argsort(-candidates[:, 4], kind='stable')
-    _, first = np.unique(voxel_ids[by_confidence], return_index=True)
-    representatives = by_confidence[first]
+    if fast_sampling:
+        # Confidence is positive. Break ties by the first input index, just
+        # like the stable sort, without sorting all candidates a second time.
+        confidence = candidates[:, 4]
+        best = np.zeros(voxel_ids.max() + 1, dtype=confidence.dtype)
+        np.maximum.at(best, voxel_ids, confidence)
+        winners = np.flatnonzero(confidence == best[voxel_ids])
+        representatives = np.full(len(best), len(candidates), dtype=np.intp)
+        np.minimum.at(representatives, voxel_ids[winners], winners)
+    else:
+        by_confidence = np.argsort(-candidates[:, 4], kind='stable')
+        _, first = np.unique(voxel_ids[by_confidence], return_index=True)
+        representatives = by_confidence[first]
     # Raster order distributes the budget over the ordered source views.
     keep = np.argsort(representatives)
     if len(keep) > max_candidates:
@@ -86,7 +104,7 @@ def fuse_reconstruction_candidates(sampled, confidence_quantile=0.2,
 def sample_reconstruction_centers(depth, confidence, predicted_w2c,
                                   predicted_intrinsics, calibrated_cam2world,
                                   view_shapes, num_queries, patch_attention=None,
-                                  *, scene_scale=None):
+                                  *, scene_scale=None, fast_sampling=False):
     """Return metric anchors in the first-camera coordinate convention."""
     if not torch.isfinite(predicted_intrinsics).all() or (
             predicted_intrinsics[..., (0, 1), (0, 1)] <= 0).any():
@@ -119,5 +137,7 @@ def sample_reconstruction_centers(depth, confidence, predicted_w2c,
         if not np.isfinite(scene_scale) or scene_scale <= 0:
             raise ValueError('invalid metric scene scale for reconstruction without baselines')
         sampled[..., :4] *= scene_scale / mean_point_distance(valid_points)
-    candidates, attention = fuse_reconstruction_candidates(sampled)
-    return sample_farthest_points(candidates, num_queries, attention=attention)
+    candidates, attention = fuse_reconstruction_candidates(
+        sampled, fast_sampling=fast_sampling)
+    return sample_farthest_points(candidates, num_queries, attention=attention,
+                                  fast_sampling=fast_sampling)
