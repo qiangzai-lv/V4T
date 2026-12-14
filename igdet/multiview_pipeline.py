@@ -1,9 +1,72 @@
+import json
+import os
+import zlib
 from pathlib import Path
 
+import mmcv
 import numpy as np
-from mmcv.transforms import BaseTransform, Compose
+from mmcv.transforms import BaseTransform, Compose, LoadImageFromFile
 
 from mmdet3d.registry import TRANSFORMS
+
+
+class SceneTarReader:
+    """Read selected JPEGs from one mounted packed_v1 archive per sample."""
+
+    def __init__(self, root, mode, image_root):
+        if mode not in ('full', 'pread'):
+            raise ValueError(f'Unsupported TAR read mode: {mode}')
+        self.root = Path(root)
+        self.image_root = Path(image_root)
+        self.mode = mode
+        manifest = json.loads((self.root / 'manifest.json').read_bytes())
+        if manifest['version'] != 1:
+            raise ValueError(f'Unsupported TAR manifest in {root}')
+        self.scenes = manifest['scenes']
+
+    def read(self, scene, filenames):
+        meta = self.scenes[scene]
+        archive = Path(meta['tar'])
+        if archive.is_absolute() or '..' in archive.parts or str(archive) != scene + '.tar':
+            raise ValueError(f'Invalid archive path for {scene}: {archive}')
+        offset, size = meta['index_offset'], meta['index_size']
+        with (self.root / archive).open('rb', buffering=0) as stream:
+            fd = stream.fileno()
+            if self.mode == 'full':
+                data = memoryview(stream.read())
+                length = len(data)
+            else:
+                length = os.fstat(fd).st_size
+                os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_RANDOM)
+            if length != meta['bytes'] or not (0 < offset < offset + size <= length):
+                raise ValueError(f'Invalid TAR or index size: {archive}')
+
+            def read_at(start, count):
+                if self.mode == 'full':
+                    return data[start:start + count]
+                return os.pread(fd, count, start)
+
+            index = json.loads(bytes(read_at(offset, size)))
+            if index['version'] != 1 or index['scene'] != scene:
+                raise ValueError(f'Mismatched TAR index: {archive}')
+            keys = [Path(name).relative_to(self.image_root).as_posix()
+                    for name in filenames]
+            # Sort physical reads only. Keep random order and repeated views.
+            images = [None] * len(keys)
+            requests = [(index['images'][key], i) for i, key in enumerate(keys)]
+            for (start, count, crc), i in sorted(requests):
+                # Include the USTAR header in the same read. A swapped index
+                # entry can have a valid CRC but belong to another camera.
+                if not 512 <= start < start + count <= offset - 512:
+                    raise ValueError(f'Invalid TAR entry: {archive}: {keys[i]}')
+                entry = memoryview(read_at(start - 512, count + 512))
+                if bytes(entry[:100]).rstrip(b'\0') != keys[i].encode():
+                    raise ValueError(f'Mismatched TAR path: {archive}: {keys[i]}')
+                jpeg = entry[512:]
+                if len(jpeg) != count or zlib.crc32(jpeg) != crc:
+                    raise ValueError(f'Corrupt TAR entry: {archive}: {keys[i]}')
+                images[i] = jpeg
+            return images
 
 
 def read_pose_matrix(file_path):
@@ -46,7 +109,8 @@ class MultiViewPipeline(BaseTransform):
                  n_images: int,
                  loading: str = 'random',
                  load_cameras: bool = False,
-                 allow_fewer_views: bool = False):
+                 allow_fewer_views: bool = False,
+                 tar_cfg=None):
         if n_images <= 0:
             raise ValueError('n_images must be positive')
         if loading not in ('random', 'uniform'):
@@ -54,6 +118,13 @@ class MultiViewPipeline(BaseTransform):
                 f'Unsupported view loading strategy: {loading}')
 
         self.transforms = Compose(transforms)
+        self.tar_reader = None
+        if tar_cfg is not None:
+            loader = self.transforms.transforms[0]
+            if type(loader) is not LoadImageFromFile or loader.ignore_empty:
+                raise ValueError('TAR mode requires LoadImageFromFile as the first transform')
+            self.image_loader = self.transforms.transforms.pop(0)
+            self.tar_reader = SceneTarReader(**tar_cfg)
         self.n_images = n_images
         self.loading = loading
         self.load_cameras = load_cameras
@@ -90,12 +161,26 @@ class MultiViewPipeline(BaseTransform):
                     'Expected shared RGB intrinsics or one 3x3/4x4 matrix per image')
             view_cam2world = []
             view_intrinsics = []
+        jpegs = None
+        if self.tar_reader is not None:
+            jpegs = self.tar_reader.read(
+                results['scene_id'], [results['img_info'][int(i)]['filename'] for i in ids])
         frame_metadata = {}
-        for i in ids:
+        for position, i in enumerate(ids):
             view_index = int(i)
             frame = results['img_info'][view_index]
             img_path = frame['filename']
-            frame_results = self.transforms(dict(img_path=img_path))
+            inputs = dict(img_path=img_path)
+            if jpegs is not None:
+                loader = self.image_loader
+                img = mmcv.imfrombytes(jpegs[position], flag=loader.color_type,
+                                       backend=loader.imdecode_backend)
+                if img is None:
+                    raise ValueError(f'Failed to decode TAR image: {img_path}')
+                if loader.to_float32:
+                    img = img.astype(np.float32)
+                inputs.update(img=img, img_shape=img.shape[:2], ori_shape=img.shape[:2])
+            frame_results = self.transforms(inputs)
             if frame_results is None:
                 raise RuntimeError(f'Failed to load image: {img_path}')
 

@@ -1,8 +1,15 @@
 _base_ = ['./igdet_scannet_recon_attn_fps.py']
 
+import os
+
 from igdet.embodiedscan_classes import SELECTED97_CLASSES
 
 data_root = 'data/embodiedscan'
+# Opt in with a mounted packed_v1 directory. Use full for OBS, pread for SFS.
+tar_root = os.getenv('V4T_TAR_ROOT')
+tar_read_mode = os.getenv('V4T_TAR_READ_MODE', 'full')
+tar_cfg = (dict(root=tar_root, mode=tar_read_mode, image_root=data_root)
+           if tar_root else None)
 ann_dir = 'full_prepared_aabb_selected97_scannet_3rscan'
 dataset_type = 'MultiViewEmbodiedScanAABBDataset'
 class_names = SELECTED97_CLASSES
@@ -22,12 +29,14 @@ image_transforms = [
 train_pipeline = [
     dict(type='LoadAnnotations3D'),
     dict(type='MultiViewPipeline', n_images=40, load_cameras=True,
-         allow_fewer_views=True, loading='random', transforms=image_transforms),
+         allow_fewer_views=True, loading='random', transforms=image_transforms,
+         tar_cfg=tar_cfg),
     dict(type='PackNeRFDetInputs', keys=collect_keys),
 ]
 predict_pipeline = [
     dict(type='MultiViewPipeline', n_images=64, load_cameras=True,
-         allow_fewer_views=True, loading='uniform', transforms=image_transforms),
+         allow_fewer_views=True, loading='uniform', transforms=image_transforms,
+         tar_cfg=tar_cfg),
     dict(type='PackNeRFDetInputs', keys=collect_keys),
 ]
 test_pipeline = [dict(type='LoadAnnotations3D')] + predict_pipeline
