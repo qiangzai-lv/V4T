@@ -37,6 +37,11 @@ class DDPCheckpointSaver:
             return
         checkpoint = dict(**kwargs)
         checkpoint["model"] = model.state_dict()
+        if hasattr(model, "ft_config"):
+            checkpoint["ft_config"] = model.ft_config
+            # Portable files, also loadable with weights_only=True off Ascend.
+            from train_utils.general import copy_data_to_device
+            checkpoint = copy_data_to_device(checkpoint, torch.device("cpu"))
         for name in self.checkpoint_names:
             path = os.path.join(self.checkpoint_folder, f"{name}.pt")
             logging.info(f"Saving checkpoint at epoch {self.epoch} to {path}")

@@ -55,7 +55,7 @@ class VGGTOmega(nn.Module):
         predictions = {
             "camera_and_register_tokens": final_tokens[:, :, :patch_token_start].contiguous(),
         }
-        with torch.autocast(device_type="cuda", enabled=False):
+        with torch.autocast(device_type=images.device.type, enabled=False):
             if self.camera_head is not None:
                 predictions["pose_enc"] = self.camera_head(
                     aggregated_tokens_list,

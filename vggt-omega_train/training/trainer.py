@@ -95,7 +95,9 @@ class Trainer:
         fsdp_settings: Optional[Dict[str, Any]] = None,
         accum_steps: int = 1,
         start_epoch: int = 0,
+        validation=None,
     ):
+        self.validation = validation
         self.accum_steps = accum_steps
         self._setup_env_variables(env_variables)
         self._setup_timers()
@@ -119,7 +121,7 @@ class Trainer:
         self.start_epoch = start_epoch
         self._check_strategy_consistency()
 
-        self._setup_device()
+        self._setup_device(distributed.backend)
 
         self._setup_torch_dist_and_backend(cuda, distributed)
 
@@ -179,10 +181,13 @@ class Trainer:
         torch.backends.cudnn.allow_tf32 = cuda_conf.allow_tf32
         setup_distributed_backend(distributed_conf.backend, distributed_conf.timeout_mins)
 
-    def _setup_device(self):
+    def _setup_device(self, backend):
         self.local_rank, self.rank = get_machine_local_and_dist_rank()
-        self.device = torch.device("cuda", self.local_rank)
-        torch.cuda.set_device(self.local_rank)
+        if backend == "hccl":
+            import torch_npu  # noqa: F401
+        self.device = torch.device("npu" if backend == "hccl" else "cuda", self.local_rank)
+        self.accelerator = getattr(torch, self.device.type)
+        self.accelerator.set_device(self.local_rank)
 
     def _is_fsdp_training(self) -> bool:
         return self.strategy == "fsdp"
@@ -376,7 +381,7 @@ class Trainer:
     def _load_resuming_checkpoint(self, ckpt_path: str):
         logging.info(f"Resuming training from {ckpt_path} (rank {self.rank})")
         # Clear CUDA cache before loading
-        torch.cuda.empty_cache()
+        self.accelerator.empty_cache()
 
         checkpoint = {}
 
@@ -392,18 +397,23 @@ class Trainer:
 
         else:
             checkpoint = load_checkpoint_file(ckpt_path)
+            if checkpoint.get("ft_config") != getattr(self.model, "ft_config", None):
+                raise ValueError("Fine-tuning configuration differs from the resume checkpoint")
             self.model.load_state_dict(checkpoint["model"])
 
             # Clear model state from checkpoint to free CPU memory
             if "model" in checkpoint:
                 del checkpoint["model"]
             gc.collect()
-            torch.cuda.empty_cache()
+            self.accelerator.empty_cache()
 
             logging.info(f"Loading the optimizer state dict (rank {self.rank})")
             restore_optimizer_state([optim.optimizer for optim in self.optims], checkpoint["optimizer"])
-            for optim in self.optims:
-                move_optimizer_state_to_device(optim.optimizer, self.device)
+            # AdamW.load_state_dict already places moments with parameters.
+            # Keep the non-capturable step scalar on CPU on Ascend.
+            if self.device.type != "npu":
+                for optim in self.optims:
+                    move_optimizer_state_to_device(optim.optimizer, self.device)
 
             # Clear optimizer state from checkpoint
             if "optimizer" in checkpoint:
@@ -426,7 +436,7 @@ class Trainer:
         # global GC & CUDA allocator flush
         gc.collect()
         del checkpoint
-        torch.cuda.empty_cache()
+        self.accelerator.empty_cache()
 
     def run(self):
         if self.epoch > 0:
@@ -437,22 +447,31 @@ class Trainer:
         self.train_dataset = instantiate(self.data_conf.train, _recursive_=False)
 
     def run_train(self):
+        if self.validation:
+            from eval.scannet import validate
+            if self.epoch == 0:
+                validate(self)
         while self.epoch < self.max_epochs:
             set_seeds(self.seed_value + self.epoch*100, self.max_epochs, self.rank)
             gc.collect()
-            torch.cuda.empty_cache()
-            torch.cuda.reset_peak_memory_stats()
+            self.accelerator.empty_cache()
+            self.accelerator.reset_peak_memory_stats()
 
             dataloader = self.train_dataset.get_loader(epoch=int(self.epoch))
+            # Stop prefetch at the epoch boundary so worker queues are drained.
+            if hasattr(dataloader.batch_sampler, "max_batches"):
+                dataloader.batch_sampler.max_batches = self.limit_train_batches
             self.train_epoch(dataloader)
 
             dist.barrier()
-            self.save_checkpoint(self.epoch)
-
             del dataloader
+            if self.validation:
+                validate(self)
+            self.save_checkpoint(self.epoch)
+            dist.barrier()
             gc.collect()
-            torch.cuda.empty_cache()
-            torch.cuda.reset_peak_memory_stats()
+            self.accelerator.empty_cache()
+            self.accelerator.reset_peak_memory_stats()
             self.epoch += 1
 
     def train_epoch(self, train_loader):
@@ -630,7 +649,7 @@ class Trainer:
             )
 
             if not skip_step_logging:
-                mem.update(torch.cuda.max_memory_allocated() // 1e9)
+                mem.update(self.accelerator.max_memory_allocated() // 1e9)
 
             if (
                 not skip_step_logging
@@ -811,9 +830,9 @@ class Trainer:
             )
         else:
             if "bfloat16" in self.optim_conf.amp.amp_dtype:
-                self.scaler = torch.amp.GradScaler("cuda", enabled=False)
+                self.scaler = torch.amp.GradScaler(self.device.type, enabled=False)
             else:
-                self.scaler = torch.amp.GradScaler("cuda", enabled=self.optim_conf.amp.enabled)
+                self.scaler = torch.amp.GradScaler(self.device.type, enabled=self.optim_conf.amp.enabled)
 
         self.gradient_clipper = instantiate(self.optim_conf.gradient_clip)
 
@@ -830,13 +849,13 @@ class Trainer:
     ):
 
         with torch.autocast(
-            device_type="cuda",
+            device_type=self.device.type,
             enabled=self.optim_conf.amp.enabled,
             dtype=get_amp_type(self.optim_conf.amp.amp_dtype),
         ):
-            y_hat = model(batch["images"])
+            y_hat = model(batch["images"], batch["query_uv"]) if "query_uv" in batch else model(batch["images"])
 
-        with torch.autocast(device_type="cuda", enabled=False):
+        with torch.autocast(device_type=self.device.type, enabled=False):
             # The camera loss weights a sequence of pose predictions, one per refinement stage.
             # This head emits a single stage, so wrap it into the list the loss expects.
             if "pose_enc" in y_hat:

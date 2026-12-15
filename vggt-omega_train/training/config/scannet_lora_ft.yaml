@@ -1,0 +1,74 @@
+defaults:
+  - default
+  - _self_
+
+exp_name: vggt_omega_scannet_lora_ft
+max_epochs: 20
+limit_train_batches: 500
+distributed:
+  backend: hccl
+
+data:
+  scannet:
+    scannet:
+      _target_: data.datasets.scannet.ScanNetDataset
+      data_root: ../../data/ScanNet_processed_v2
+  train:
+    dataset:
+      dataset_configs: ${data.scannet}
+    num_workers: 6
+    per_gpu_batch_scale: 0.1
+    common_config:
+      img_size: 384
+      fixed_base_side: true
+      frames_per_sample_range: [4, 16]
+      augs:
+        aspects: [0.75, 0.75]
+        aspect_ratio_candidates: [0.75]
+
+model:
+  _target_: train_utils.lora.build_model
+  weights: ../../data/pretrain/vggt_omega_1b_512.pt
+  lora:
+    block_indices: [3, 4, 10, 11, 16, 17, 22, 23]
+    rank: 8
+    alpha: 16
+    dropout: 0.0
+    checkpoint_start_block: 3
+
+loss:
+  intrinsics_warmup_ratio: 0.1
+
+validation:
+  scenes: 30
+  groups: 3
+  seed: 42
+
+optim:
+  frozen_module_names: [aggregator.patch_embed]
+  optimizer:
+    lr: 1.0e-5
+  options:
+    lr:
+      - scheduler:
+          _target_: train_utils.lora.warmup_cosine
+          peak: 1.0e-5
+      - param_names: ["aggregator.*.lora_*.weight"]
+        scheduler:
+          _target_: train_utils.lora.warmup_cosine
+          peak: 1.0e-4
+    weight_decay:
+      - scheduler:
+          _target_: fvcore.common.param_scheduler.ConstantParamScheduler
+          value: 0.05
+      - param_names: ["aggregator.*.lora_*.weight"]
+        scheduler:
+          _target_: fvcore.common.param_scheduler.ConstantParamScheduler
+          value: 0.01
+checkpoint:
+  save_dir: ../../work_dirs/${exp_name}/checkpoints
+  save_freq: 1
+logging:
+  log_dir: ../../work_dirs/${exp_name}/logs
+  tensorboard_writer:
+    path: ../../work_dirs/${exp_name}/tensorboard

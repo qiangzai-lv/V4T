@@ -170,6 +170,7 @@ class DynamicBatchSampler(Sampler):
         self.aspect_ratio_candidates = aspect_ratio_candidates
         self.rng = random.Random()
         self.per_gpu_batch_scale = per_gpu_batch_scale
+        self.max_batches = None
         self.seed = seed
 
         image_num_weights = FRAME_COUNT_SAMPLING_WEIGHTS
@@ -201,7 +202,7 @@ class DynamicBatchSampler(Sampler):
 
     def __iter__(self):
         sampler_iterator = iter(self.sampler)
-        while True:
+        for _ in range(len(self)):
             image_num = int(
                 np.random.choice(
                     self.possible_nums,
@@ -241,7 +242,7 @@ class DynamicBatchSampler(Sampler):
             yield current_batch
 
     def __len__(self):
-        return 1_000_000
+        return self.max_batches if self.max_batches is not None else 1_000_000
 
 
 class DynamicDistributedSampler(DistributedSampler):

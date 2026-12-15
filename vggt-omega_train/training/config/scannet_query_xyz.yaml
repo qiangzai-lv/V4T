@@ -1,0 +1,56 @@
+defaults:
+  - scannet_lora_ft
+  - _self_
+
+exp_name: vggt_omega_scannet_query_xyz
+data:
+  train:
+    dataset:
+      _target_: data.query_sampling.QueryDataset
+      sampling:
+        grid: [16, 22]
+        boundary: 96
+        tracks: 64
+        threshold: 0.05
+
+model:
+  _target_: train_utils.query_model.build_query_model
+  weights: ../../work_dirs/vggt_omega_scannet_lora_ft/checkpoints/checkpoint_5.pt
+  chunk_size: 4096
+  decoder:
+    dim: 512
+    heads: 4
+    layers: 6
+    points: 4
+    ffn_dim: 2048
+    patch: 9
+    bands: 8
+
+loss:
+  _target_: losses.query_loss.QueryLoss
+  reprojection_weight: 1.0
+  track:
+    min_valid_pixels: 13
+
+optim:
+  gradient_clip:
+    configs:
+      - {module_name: aggregator, max_norm: 1.0}
+      - {module_name: camera_head, max_norm: 1.0}
+      - {module_name: query_head, max_norm: 1.0}
+  options:
+    lr:
+      - scheduler:
+          _target_: train_utils.lora.warmup_cosine
+          peak: 1.0e-5
+      - param_names: ["aggregator.*.lora_*.weight", "query_head.*"]
+        scheduler:
+          _target_: train_utils.lora.warmup_cosine
+          peak: 1.0e-4
+
+logging:
+  scalar_keys_to_log:
+    train:
+      keys_to_log: [loss_objective, loss_camera, loss_T, loss_R, loss_FL, loss_PW,
+                    loss_depth, loss_reg_depth, loss_conf_depth, loss_point, loss_consistency,
+                    consistency_valid_count, loss_uv, nonpositive_ratio, abs_rel, d1, Auc_3, Auc_30]

@@ -83,6 +83,7 @@ class Aggregator(nn.Module):
         self.depth = depth
         self.patch_size = patch_size
         self.use_checkpoint = use_checkpoint
+        self.checkpoint_start_block = 0
         self.cached_layer_indices = set(cached_layer_indices)
         self.camera_token = nn.Parameter(torch.empty(1, 2, 1, embed_dim))
         self.register_token = nn.Parameter(torch.empty(1, 2, num_register_tokens, embed_dim))
@@ -106,8 +107,8 @@ class Aggregator(nn.Module):
         named_apply(init_weights_vit, self.frame_blocks)
         named_apply(init_weights_vit, self.inter_frame_blocks)
 
-    def _run_block(self, block: nn.Module, tokens: torch.Tensor, rope_sincos) -> torch.Tensor:
-        if self.use_checkpoint and self.training:
+    def _run_block(self, index: int, block: nn.Module, tokens: torch.Tensor, rope_sincos) -> torch.Tensor:
+        if self.use_checkpoint and self.training and index >= self.checkpoint_start_block:
             return checkpoint(block, tokens, rope_sincos, use_reentrant=False)
         return block(tokens, rope_sincos)
 
@@ -178,7 +179,7 @@ class Aggregator(nn.Module):
         rope_sincos: tuple[torch.Tensor, torch.Tensor],
     ) -> tuple[torch.Tensor, torch.Tensor]:
         tokens = tokens.view(batch_size * num_frames, num_tokens, embed_dim)
-        tokens = self._run_block(self.frame_blocks[block_idx], tokens, rope_sincos)
+        tokens = self._run_block(block_idx, self.frame_blocks[block_idx], tokens, rope_sincos)
         return tokens, tokens.view(batch_size, num_frames, num_tokens, embed_dim)
 
     def _run_inter_frame_attention_block(
@@ -195,7 +196,7 @@ class Aggregator(nn.Module):
 
         if attention_type == "global":
             tokens = tokens.view(batch_size, num_frames * num_tokens, embed_dim)
-            tokens = self._run_block(self.inter_frame_blocks[block_idx], tokens, None)
+            tokens = self._run_block(block_idx, self.inter_frame_blocks[block_idx], tokens, None)
             return tokens.view(batch_size, num_frames, num_tokens, embed_dim)
 
         if attention_type != "register":
@@ -214,7 +215,7 @@ class Aggregator(nn.Module):
         )
 
         camera_and_register_tokens = self._run_block(
-            self.inter_frame_blocks[block_idx], camera_and_register_tokens, None
+            block_idx, self.inter_frame_blocks[block_idx], camera_and_register_tokens, None
         )
         tokens = torch.cat([camera_and_register_tokens, patch_tokens], dim=1)
 
