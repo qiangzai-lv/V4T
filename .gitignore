@@ -140,3 +140,6 @@ thirty_part
 
 tests
 kernel_meta
+
+# Ascend graph fusion report
+/fusion_result.json

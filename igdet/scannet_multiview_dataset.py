@@ -153,13 +153,7 @@ class MultiViewScanNetDataset(Det3DDataset):
             with_yaw=False,
             origin=(0.5, 0.5, 0.5)).convert_to(self.box_mode_3d)
 
-        # count the numbers
-        for label in ann_info['gt_labels_3d']:
-            if label != -1:
-                # cat_name = self.metainfo['classes'][label]
-                cat_name = label
-                self.num_ins_per_cat[cat_name] += 1
-
+        # Det3DDataset.parse_ann_info already counts each instance.
         return ann_info
 
 
