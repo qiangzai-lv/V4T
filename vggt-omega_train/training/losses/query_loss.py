@@ -73,6 +73,9 @@ class QueryLoss(MultitaskLoss):
         if schedule_progress >= self.intrinsics_warmup_ratio:
             _, predicted = encoding_to_camera(predictions['pose_enc'], (h, w))
             k = torch.cat([predicted[..., :2], k[..., 2:]], dim=-1)
+        if 'ids' in batch:
+            # Camera loss covers the full scene. Only decoded views have UV targets.
+            k = k.gather(1, batch['ids'][..., None, None].expand(-1, -1, 3, 3))
         uv = project_uv(predictions['camera_points'], k, h, w)
         uv_error = F.smooth_l1_loss(uv, batch['query_uv'], reduction='none').mean(-1)
         out['loss_uv'] = masked_mean(uv_error, valid & (depth > .01))

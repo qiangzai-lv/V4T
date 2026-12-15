@@ -76,6 +76,19 @@ class IGDet(Base3DDetector):
         if query_init != 'learned':
             self.initial_center_head.requires_grad_(False)
 
+        self._init_backbone_decoder(vggt_omega_checkpoint, vggt_lora_cfg,
+                                    token_dim, decoder_cfg, deformable_num_points)
+        self.pos_embedding = PositionEmbeddingCoordsSine(
+            d_pos=token_dim, pos_type=position_embedding, normalize=False)
+        self.query_projection = GenericMLP(
+            input_dim=token_dim, hidden_dims=[token_dim], output_dim=token_dim,
+            use_conv=True, output_use_activation=True, hidden_use_bias=True)
+        self.gt_points_dir = Path(gt_points_dir) if gt_points_dir is not None else None
+        self._vggt_gt_scale_cache = {}
+        self._fps_anchor_cache = {}
+
+    def _init_backbone_decoder(self, vggt_omega_checkpoint, vggt_lora_cfg,
+                               token_dim, decoder_cfg, deformable_num_points):
         # The frozen Camera Head is used only for reconstruction queries.
         self.vggt_encoder = VGGTOmega()
         self.vggt_encoder.load_state_dict(torch.load(
@@ -102,14 +115,6 @@ class IGDet(Base3DDetector):
             num_feature_levels=len(dense_head.intermediate_layer_idx),
             num_points=deformable_num_points,
             dropout=decoder_cfg['dec_dropout'])
-        self.pos_embedding = PositionEmbeddingCoordsSine(
-            d_pos=token_dim, pos_type=position_embedding, normalize=False)
-        self.query_projection = GenericMLP(
-            input_dim=token_dim, hidden_dims=[token_dim], output_dim=token_dim,
-            use_conv=True, output_use_activation=True, hidden_use_bias=True)
-        self.gt_points_dir = Path(gt_points_dir) if gt_points_dir is not None else None
-        self._vggt_gt_scale_cache = {}
-        self._fps_anchor_cache = {}
 
     def _configure_vggt_trainability(self, training):
         self.vggt_encoder.requires_grad_(False)

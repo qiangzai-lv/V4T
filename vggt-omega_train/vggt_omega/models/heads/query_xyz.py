@@ -44,7 +44,7 @@ class QueryLayer(nn.Module):
     def project(self, memory):
         return self.value(memory).unflatten(-1, (self.heads, -1)).float().contiguous()
 
-    def forward(self, q, pos, uv, value, shapes, starts, wh):
+    def attend(self, q, pos, uv, value, shapes, starts, wh):
         from mmcv.ops.multi_scale_deform_attn import (
             MultiScaleDeformableAttnFunction, multi_scale_deformable_attn_pytorch,
         )
@@ -60,7 +60,10 @@ class QueryLayer(nn.Module):
                 result = multi_scale_deformable_attn_pytorch(value, shapes, points, scores)
             else:
                 result = MultiScaleDeformableAttnFunction.apply(value, shapes, starts, points, scores, 64)
-        q = q + self.out(result)
+        return self.out(result)
+
+    def forward(self, q, pos, uv, value, shapes, starts, wh):
+        q = q + self.attend(q, pos, uv, value, shapes, starts, wh)
         return q + self.ffn(q)
 
 

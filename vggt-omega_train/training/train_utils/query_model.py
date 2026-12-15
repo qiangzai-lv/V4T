@@ -28,6 +28,10 @@ def build_query_model(weights, lora, decoder, chunk_size=4096, **kwargs):
 def load_query_checkpoint(path):
     """Load a trusted full or best query checkpoint, only best weights require the original dense file."""
     state = torch.load(path, map_location='cpu', weights_only=False, mmap=True)
+    if 'joint_query_config' in state:
+        state = dict(ft_config=state['joint_query_config'], model={
+            k.removeprefix('vggt_encoder.'): v for k, v in state['state_dict'].items()
+            if k.startswith('vggt_encoder.')})
     cfg = dict(state['ft_config'])
     if 'trainable' in state:
         model = build_query_model(**cfg)
@@ -44,4 +48,5 @@ def load_query_checkpoint(path):
             inject(dense.aggregator, **lora)
             model = OmegaQueryXYZ(dense, decoder, chunk)
         model.load_state_dict(state['model'], strict=True, assign=True)
+    model.ft_config = state['ft_config']
     return model
