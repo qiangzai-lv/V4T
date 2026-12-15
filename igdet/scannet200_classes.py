@@ -207,3 +207,6 @@ DETECTION_CLASSES = (
 )
 CLASS_NAMES = tuple(name for _, name, _ in DETECTION_CLASSES)
 ID_TO_LABEL = {raw_id: i for i, (raw_id, _, _) in enumerate(DETECTION_CLASSES)}
+
+# Stable ScanNet200 prefix shared by the native 3RScan converter and joint model.
+JOINT_CLASSES = CLASS_NAMES + ('carpet', 'vase')

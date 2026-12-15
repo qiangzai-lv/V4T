@@ -395,8 +395,12 @@ class IGDetHead(BaseModule):
             (centers.shape[0],), self.n_classes,
             dtype=torch.long, device=centers.device)
         cls_target[pred_indices] = gt_labels[gt_indices]
+        # Hungarian focal cost only indexes GT columns. Exclude unsupported
+        # negative columns from the sigmoid focal loss as well.
+        mask = (input_meta or {}).get('valid_class_mask')
+        weight = None if mask is None else cls_scores.new_tensor(mask).expand_as(cls_scores)
         cls_loss = self.cls_loss(
-            cls_scores, cls_target, avg_factor=avg_factor)
+            cls_scores, cls_target, weight=weight, avg_factor=avg_factor)
         cls_loss = cls_loss * self.loss_weights['cls_loss']
 
         if pred_indices.numel() == 0:
@@ -479,6 +483,9 @@ class IGDetHead(BaseModule):
             centers, sizes, cls_scores = center_preds[stage_idx].t(), size_preds[stage_idx].t(), cls_preds[
                 stage_idx].t()
             scores = cls_scores.sigmoid()
+            mask = input_meta.get('valid_class_mask')
+            if mask is not None:
+                scores = scores * scores.new_tensor(mask)
 
             max_scores, _ = scores.max(dim=1)
 

@@ -14,6 +14,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--model', default='data/pretrain/Qwen3-Embedding-0.6B')
     parser.add_argument('--config', default='configs/igdet/igdet_scannet_qwen3_06b.py')
+    parser.add_argument('--reuse-prefix', type=Path,
+                        help='Keep an existing ordered vocabulary bit-identical.')
     args = parser.parse_args()
     cfg = Config.fromfile(args.config, import_custom_modules=False)
     classifier = cfg.model.bbox_head.text_classifier
@@ -30,6 +32,14 @@ def main():
     embeddings = F.normalize(hidden.float(), dim=-1)
     if embeddings.shape != (len(names), classifier.text_dim):
         raise ValueError(f'Unexpected embedding shape {embeddings.shape}')
+    if args.reuse_prefix:
+        prefix = torch.load(args.reuse_prefix, map_location='cpu', weights_only=True)
+        n = len(prefix['class_names'])
+        if (prefix['model_name'] != Path(args.model).name or prefix['pooling'] != 'last_token'
+                or list(prefix['class_names']) != names[:n] or list(prefix['texts']) != texts[:n]
+                or prefix['embeddings'].shape != (n, classifier.text_dim)):
+            raise ValueError('Embedding prefix does not match the model and ordered prompts')
+        embeddings[:n] = prefix['embeddings']
     torch.testing.assert_close(embeddings.norm(dim=-1), torch.ones(len(names)))
     path.parent.mkdir(parents=True, exist_ok=True)
     torch.save(dict(model_name=Path(args.model).name, texts=texts, class_names=names,
