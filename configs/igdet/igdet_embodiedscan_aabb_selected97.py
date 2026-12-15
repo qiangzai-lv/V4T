@@ -10,6 +10,12 @@ tar_root = os.getenv('V4T_TAR_ROOT')
 tar_read_mode = os.getenv('V4T_TAR_READ_MODE', 'full')
 tar_cfg = (dict(root=tar_root, mode=tar_read_mode, image_root=data_root)
            if tar_root else None)
+cache_root = os.getenv('V4T_TAR_CACHE_ROOT')
+if tar_cfg and tar_read_mode == 'full' and cache_root:
+    tar_cfg['cache_cfg'] = dict(
+        root=cache_root,
+        max_bytes=int(os.getenv('V4T_TAR_CACHE_GB', '96')) << 30,
+        reserve_bytes=int(os.getenv('V4T_TAR_CACHE_RESERVE_GB', '20')) << 30)
 ann_dir = 'full_prepared_aabb_selected97_scannet_3rscan'
 dataset_type = 'MultiViewEmbodiedScanAABBDataset'
 class_names = SELECTED97_CLASSES

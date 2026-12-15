@@ -1,6 +1,7 @@
 import json
 import os
 import zlib
+from functools import partial
 from pathlib import Path
 
 import mmcv
@@ -13,9 +14,15 @@ from mmdet3d.registry import TRANSFORMS
 class SceneTarReader:
     """Read selected JPEGs from one mounted packed_v1 archive per sample."""
 
-    def __init__(self, root, mode, image_root):
+    def __init__(self, root, mode, image_root, cache_cfg=None):
         if mode not in ('full', 'pread'):
             raise ValueError(f'Unsupported TAR read mode: {mode}')
+        self.cache = None
+        if cache_cfg is not None:
+            from .scene_tar_cache import SceneTarCache
+            if mode != 'full':
+                raise ValueError('Local TAR cache requires full mode')
+            self.cache = SceneTarCache(**cache_cfg)
         self.root = Path(root)
         self.image_root = Path(image_root)
         self.mode = mode
@@ -29,44 +36,52 @@ class SceneTarReader:
         archive = Path(meta['tar'])
         if archive.is_absolute() or '..' in archive.parts or str(archive) != scene + '.tar':
             raise ValueError(f'Invalid archive path for {scene}: {archive}')
+        source = self.root / archive
+        extract = partial(self._extract, scene, filenames, meta, archive)
+        if self.cache is not None:
+            return self.cache.read(source, meta, extract)
+        with source.open('rb', buffering=0) as stream:
+            return extract(memoryview(stream.read()) if self.mode == 'full' else stream)
+
+    def _extract(self, scene, filenames, meta, archive, stream):
         offset, size = meta['index_offset'], meta['index_size']
-        with (self.root / archive).open('rb', buffering=0) as stream:
-            fd = stream.fileno()
-            if self.mode == 'full':
-                data = memoryview(stream.read())
-                length = len(data)
-            else:
-                length = os.fstat(fd).st_size
-                os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_RANDOM)
-            if length != meta['bytes'] or not (0 < offset < offset + size <= length):
-                raise ValueError(f'Invalid TAR or index size: {archive}')
+        if isinstance(stream, memoryview):
+            length = len(stream)
 
             def read_at(start, count):
-                if self.mode == 'full':
-                    return data[start:start + count]
+                return stream[start:start + count]
+        else:
+            fd = stream.fileno()
+            length = os.fstat(fd).st_size
+            os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_RANDOM)
+
+            def read_at(start, count):
                 return os.pread(fd, count, start)
 
-            index = json.loads(bytes(read_at(offset, size)))
-            if index['version'] != 1 or index['scene'] != scene:
-                raise ValueError(f'Mismatched TAR index: {archive}')
-            keys = [Path(name).relative_to(self.image_root).as_posix()
-                    for name in filenames]
-            # Sort physical reads only. Keep random order and repeated views.
-            images = [None] * len(keys)
-            requests = [(index['images'][key], i) for i, key in enumerate(keys)]
-            for (start, count, crc), i in sorted(requests):
-                # Include the USTAR header in the same read. A swapped index
-                # entry can have a valid CRC but belong to another camera.
-                if not 512 <= start < start + count <= offset - 512:
-                    raise ValueError(f'Invalid TAR entry: {archive}: {keys[i]}')
-                entry = memoryview(read_at(start - 512, count + 512))
-                if bytes(entry[:100]).rstrip(b'\0') != keys[i].encode():
-                    raise ValueError(f'Mismatched TAR path: {archive}: {keys[i]}')
-                jpeg = entry[512:]
-                if len(jpeg) != count or zlib.crc32(jpeg) != crc:
-                    raise ValueError(f'Corrupt TAR entry: {archive}: {keys[i]}')
-                images[i] = jpeg
-            return images
+        if length != meta['bytes'] or not (0 < offset < offset + size <= length):
+            raise ValueError(f'Invalid TAR or index size: {archive}')
+
+        index = json.loads(bytes(read_at(offset, size)))
+        if index['version'] != 1 or index['scene'] != scene:
+            raise ValueError(f'Mismatched TAR index: {archive}')
+        keys = [Path(name).relative_to(self.image_root).as_posix()
+                for name in filenames]
+        # Sort physical reads only. Keep random order and repeated views.
+        images = [None] * len(keys)
+        requests = [(index['images'][key], i) for i, key in enumerate(keys)]
+        for (start, count, crc), i in sorted(requests):
+            # Include the USTAR header in the same read. A swapped index
+            # entry can have a valid CRC but belong to another camera.
+            if not 512 <= start < start + count <= offset - 512:
+                raise ValueError(f'Invalid TAR entry: {archive}: {keys[i]}')
+            entry = memoryview(read_at(start - 512, count + 512))
+            if bytes(entry[:100]).rstrip(b'\0') != keys[i].encode():
+                raise ValueError(f'Mismatched TAR path: {archive}: {keys[i]}')
+            jpeg = entry[512:]
+            if len(jpeg) != count or zlib.crc32(jpeg) != crc:
+                raise ValueError(f'Corrupt TAR entry: {archive}: {keys[i]}')
+            images[i] = jpeg
+        return images
 
 
 def read_pose_matrix(file_path):

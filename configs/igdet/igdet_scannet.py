@@ -10,9 +10,9 @@ env_cfg = dict(dist_cfg=dict(backend=_dist_backend_))
 
 custom_imports = dict(imports=['igdet'], allow_failed_imports=False)
 
-data_root = 'data_2/ScanNet_processed_v2'
+data_root = 'data/ScanNet_processed_v2'
 gt_points_dir = f'{data_root}/points'
-vggt_omega_checkpoint = 'data_2/pretrain/vggt_omega_1b_512.pt'
+vggt_omega_checkpoint = 'data/pretrain/vggt_omega_1b_512.pt'
 
 _token_dim_ = 512
 _decoder_layer_num = 6
