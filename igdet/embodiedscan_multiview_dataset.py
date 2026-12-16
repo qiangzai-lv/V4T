@@ -27,16 +27,19 @@ class MultiViewEmbodiedScanAABBDataset(BaseDataset):
         super().__init__(data_root=data_root, ann_file=ann_file, **kwargs)
 
     def load_data_list(self):
-        annotations = load(self.ann_file)
-        classes = tuple(self._metainfo['classes'])
+        return self._load_calibrated(load(self.ann_file), self.scale_file,
+                                     tuple(self._metainfo['classes']))
+
+    def _load_calibrated(self, annotations, scale_file, classes):
+        """Parse one source using its own calibration file and label prefix."""
         categories = annotations['metainfo']['categories']
         if len(set(classes)) != len(classes) or not set(classes).issubset(categories):
             raise ValueError('class names must be unique entries in EmbodiedScan categories')
         label_mapping = {int(categories[name]): i for i, name in enumerate(classes)}
-        with self.scale_file.open(encoding='utf-8') as stream:
+        with scale_file.open(encoding='utf-8') as stream:
             scales = json.load(stream)
         if scales['version'] != SCALE_VERSION:
-            raise ValueError(f'{self.scale_file}: unsupported EmbodiedScan scale format')
+            raise ValueError(f'{scale_file}: unsupported EmbodiedScan scale format')
 
         data_list = []
         for raw in annotations['data_list']:
@@ -44,7 +47,7 @@ class MultiViewEmbodiedScanAABBDataset(BaseDataset):
             try:
                 entry = scales['scenes'][scene_id]
             except KeyError as error:
-                raise ValueError(f'{scene_id}: missing scales in {self.scale_file}') from error
+                raise ValueError(f'{scene_id}: missing scales in {scale_file}') from error
             info = self._parse_scene(raw, entry)
             if not self.test_mode or self.load_eval_anns:
                 anno = self._parse_annotations(raw, label_mapping)

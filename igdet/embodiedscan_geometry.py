@@ -5,7 +5,8 @@ import hashlib
 import numpy as np
 
 
-DEPTH_DIVISORS = {'scannet': 1000., '3rscan': 1000., 'matterport3d': 4000.}
+DEPTH_DIVISORS = {'scannet': 1000., '3rscan': 1000., 'matterport3d': 4000.,
+                  'housecat6d': 1000.}
 SCALE_VERSION = 1
 
 
@@ -36,6 +37,10 @@ def frame_signature(scene, poses):
             elif value is not None:
                 digest.update(np.asarray(value, dtype='<f8').tobytes())
             digest.update(b'\0')
+        # Older datasets use a constant unit per source. Preserve their hashes.
+        if 'depth_scale' in item:
+            digest.update(b'depth_scale=')
+            digest.update(np.asarray(item['depth_scale'], dtype='<f8').tobytes())
     return digest.hexdigest()
 
 

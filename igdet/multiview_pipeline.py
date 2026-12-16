@@ -12,7 +12,7 @@ from mmdet3d.registry import TRANSFORMS
 
 
 class SceneTarReader:
-    """Read selected JPEGs from one mounted packed_v1 archive per sample."""
+    """Read selected RGB images from one mounted packed_v1 archive per sample."""
 
     def __init__(self, root, mode, image_root, cache_cfg=None):
         if mode not in ('full', 'pread'):
@@ -125,7 +125,8 @@ class MultiViewPipeline(BaseTransform):
                  loading: str = 'random',
                  load_cameras: bool = False,
                  allow_fewer_views: bool = False,
-                 tar_cfg=None):
+                 tar_cfg=None,
+                 unpacked_sources=()):
         if n_images <= 0:
             raise ValueError('n_images must be positive')
         if loading not in ('random', 'uniform'):
@@ -140,16 +141,22 @@ class MultiViewPipeline(BaseTransform):
                 raise ValueError('TAR mode requires LoadImageFromFile as the first transform')
             self.image_loader = self.transforms.transforms.pop(0)
             self.tar_reader = SceneTarReader(**tar_cfg)
+            # Fall back only for a wholly absent, explicitly allowed source.
+            # Partial manifests and corrupt entries must still fail loudly.
+            packed = {key.partition('/')[0] for key in self.tar_reader.scenes}
+            self.unpacked_sources = set(unpacked_sources) - packed
         self.n_images = n_images
         self.loading = loading
         self.load_cameras = load_cameras
         self.allow_fewer_views = allow_fewer_views
 
-    def _select_view_indices(self, num_views: int) -> np.ndarray:
+    def _select_view_indices(self, num_views: int, allow_fewer_views=False) -> np.ndarray:
         if num_views <= 0:
             raise ValueError('A scene must contain at least one image')
 
-        count = min(num_views, self.n_images) if self.allow_fewer_views else self.n_images
+        count = self.n_images
+        if self.allow_fewer_views or allow_fewer_views:
+            count = min(num_views, count)
         if self.loading == 'random':
             return np.random.choice(
                 num_views, count, replace=count > num_views)
@@ -158,7 +165,8 @@ class MultiViewPipeline(BaseTransform):
             np.linspace(0, num_views - 1, count)).astype(np.int64)
 
     def transform(self, results: dict) -> dict:
-        ids = self._select_view_indices(len(results['img_info']))
+        ids = self._select_view_indices(
+            len(results['img_info']), results.get('allow_fewer_views', False))
         imgs = []
         extrinsics = []
         src_img_paths = []
@@ -177,7 +185,8 @@ class MultiViewPipeline(BaseTransform):
             view_cam2world = []
             view_intrinsics = []
         jpegs = None
-        if self.tar_reader is not None:
+        if (self.tar_reader is not None and
+                results['scene_id'].partition('/')[0] not in self.unpacked_sources):
             jpegs = self.tar_reader.read(
                 results['scene_id'], [results['img_info'][int(i)]['filename'] for i in ids])
         frame_metadata = {}
@@ -195,6 +204,8 @@ class MultiViewPipeline(BaseTransform):
                 if loader.to_float32:
                     img = img.astype(np.float32)
                 inputs.update(img=img, img_shape=img.shape[:2], ori_shape=img.shape[:2])
+            elif self.tar_reader is not None:
+                inputs = self.image_loader(inputs)
             frame_results = self.transforms(inputs)
             if frame_results is None:
                 raise RuntimeError(f'Failed to load image: {img_path}')
